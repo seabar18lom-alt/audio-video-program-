@@ -268,7 +268,8 @@ class KaraokeExport(unittest.TestCase):
         output = self.folder/'노래방.mp4'
         video.export_video(self.make_audio(), rows, 4, video.settings({}), output)
         positions = []
-        for when in (1.4, 2.0, 3.0, 3.5):
+        # 3.3s: stage 2 fades the last 0.24s of a line out, so sample before it.
+        for when in (1.4, 2.0, 3.0, 3.3):
             png = self.folder/f'f{when}.png'
             subprocess.run(['ffmpeg', '-v', 'error', '-y', '-ss', str(when), '-i', str(output),
                             '-frames:v', '1', str(png)], check=True)

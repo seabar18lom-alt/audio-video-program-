@@ -5,8 +5,10 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
+from array import array
 from pathlib import Path
 from PySide6.QtCore import Qt, QRectF, QPointF
 from PySide6.QtGui import QImage, QImageReader, QPainter, QColor, QFont, QFontMetricsF, QLinearGradient, QPen, QPainterPath
@@ -26,6 +28,23 @@ LYRIC_ADJACENT = '#9ea6b2'
 LYRIC_ADJACENT_RATIO = .70
 LYRIC_BASE_ALPHA = 64
 
+# Every frame of the video is rendered, so the whole song plays at a true 30fps.
+FPS = 30
+
+# Offline spectrum: an ffmpeg-decoded low-rate mono stream is plenty for eight
+# musical bands, and keeps the analysis to the standard library only (no numpy).
+SPECTRUM_RATE = 8000        # Hz of the decoded PCM used for the analysis
+SPECTRUM_WINDOW = 512       # 64ms analysis window at 8000Hz
+SPECTRUM_BANDS = (60, 110, 170, 260, 400, 620, 950, 1400, 2100, 3200)
+SPECTRUM_FLOOR = 26         # dB of dynamic range kept per band
+SPECTRUM_SILENT = -42       # a band quieter than this never lights up
+SPECTRUM_GATE = 26          # dB below the loudest band at that frame: silent
+SPECTRUM_GATE_RAMP = 10     # dB ramp from that gate up to full height
+
+# Lyric line cross-fade for the fade and lyric-card styles.
+FADE_IN_SECONDS = .32
+FADE_OUT_SECONDS = .24
+
 
 class Cancelled(Exception): pass
 
@@ -44,6 +63,10 @@ def settings(value=None):
     return result
 
 
+def _no_window():
+    return subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0
+
+
 def find_ffmpeg():
     candidates = [Path(__file__).resolve().parents[1]/'ffmpeg'/'bin'/'ffmpeg.exe',
                   Path(__file__).resolve().parents[1]/'ffmpeg.exe']
@@ -53,6 +76,201 @@ def find_ffmpeg():
     if not found:
         raise FileNotFoundError('FFmpeg를 찾을 수 없습니다. PATH에 등록하거나 앱의 ffmpeg/bin 폴더에 ffmpeg.exe를 넣어주세요.')
     return found
+
+
+def decode_mono_pcm(audio, rate=SPECTRUM_RATE, cancel=None):
+    """Decode anything FFmpeg reads into mono s16 samples, without temp files."""
+    ffmpeg = find_ffmpeg()
+    args = [ffmpeg, '-hide_banner', '-loglevel', 'error', '-nostdin', '-i', str(audio),
+            '-vn', '-ac', '1', '-ar', str(int(rate)), '-f', 's16le', '-acodec', 'pcm_s16le', 'pipe:1']
+    proc = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, creationflags=_no_window())
+    chunks, errors = [], b''
+    try:
+        while True:
+            if cancel is not None and cancel.is_set():
+                raise Cancelled()
+            chunk = proc.stdout.read(1 << 18)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        errors = proc.stderr.read() or b''
+        proc.wait()
+    finally:
+        if proc.poll() is None:
+            proc.kill(); proc.wait()
+        for pipe in (proc.stdout, proc.stderr):
+            try: pipe.close()
+            except OSError: pass
+    if proc.returncode:
+        detail = errors.decode('utf8', 'replace')[-800:]
+        raise RuntimeError('음원을 디코딩하지 못했습니다.\n' + detail)
+    data = b''.join(chunks)
+    samples = array('h')
+    samples.frombytes(data[:len(data)//2*2])
+    if sys.byteorder != 'little':
+        samples.byteswap()
+    return samples
+
+
+class Spectrum:
+    """Per-video-frame loudness of a few musical bands, each value 0..1."""
+
+    def __init__(self, frames, fps=FPS, bands=SPECTRUM_BANDS):
+        self.frames = [tuple(float(value) for value in frame) for frame in frames]
+        self.fps = float(fps)
+        self.bands = tuple(float(band) for band in bands)
+
+    def __len__(self):
+        return len(self.frames)
+
+    def __bool__(self):
+        return bool(self.frames)
+
+    @property
+    def duration(self):
+        return len(self.frames)/self.fps
+
+    def at(self, time):
+        """Band values at a moment, blended between the two nearest frames."""
+        if time is None or not self.frames:
+            return None
+        position = max(0.0, min(len(self.frames)-1.0, float(time)*self.fps))
+        low = int(position)
+        high = min(low+1, len(self.frames)-1)
+        weight = position - low
+        first, second = self.frames[low], self.frames[high]
+        return tuple(a*(1-weight) + b*weight for a, b in zip(first, second))
+
+    def level(self, time):
+        values = self.at(time)
+        return 0.0 if not values else sum(values)/len(values)
+
+    def bars(self, time, count=35):
+        """`count` display bars stretched across the band axis."""
+        values = self.at(time)
+        if values is None or count < 1:
+            return None
+        if len(values) == 1:
+            return (values[0],)*count
+        span = len(values)-1
+        result = []
+        for index in range(count):
+            position = (index/(count-1) if count > 1 else 0)*span
+            low = int(math.floor(position))
+            high = min(low+1, span)
+            weight = position - low
+            result.append(values[low]*(1-weight) + values[high]*weight)
+        return tuple(result)
+
+
+def _percentile(values, share):
+    if not values:
+        return 0.0
+    ordered = sorted(values)
+    index = int(round(share*(len(ordered)-1)))
+    return ordered[max(0, min(len(ordered)-1, index))]
+
+
+def _normalise_bands(raw, count):
+    """Per-band dB scale plus a per-frame gate against spectral leakage.
+
+    Without the gate a band that only ever hears leakage from a nearby strong
+    note would still fill its whole height, because its own history is quiet.
+    """
+    if not raw:
+        return []
+    floors = []
+    for index in range(count):
+        decibels = [20*math.log10(frame[index]+1e-9) for frame in raw]
+        top = _percentile(decibels, .90)
+        floors.append(None if top < SPECTRUM_SILENT else top-SPECTRUM_FLOOR)
+    result = []
+    for frame in raw:
+        decibels = [20*math.log10(value+1e-9) for value in frame]
+        loudest = max(decibels)
+        row = []
+        for index, value in enumerate(decibels):
+            floor = floors[index]
+            if floor is None:
+                row.append(0.0)
+                continue
+            relative = max(0.0, min(1.0, (value-(loudest-SPECTRUM_GATE))/(SPECTRUM_GATE_RAMP)))
+            row.append(min(max(0.0, min(1.0, (value-floor)/SPECTRUM_FLOOR)), relative))
+        result.append(row)
+    # A short release keeps the bars from flickering frame to frame.
+    smoothed, previous = [], [0.0]*count
+    for row in result:
+        previous = [max(value, prior*.62) for value, prior in zip(row, previous)]
+        smoothed.append(list(previous))
+    return smoothed
+
+
+_SPECTRUM_CACHE = {}
+_SPECTRUM_ORDER = []
+
+
+def analyze_spectrum(audio, duration=None, fps=FPS, rate=SPECTRUM_RATE, window=SPECTRUM_WINDOW,
+                     bands=SPECTRUM_BANDS, cancel=None, progress=None):
+    """Offline band energy for every frame of the song (standard library only).
+
+    The audio is decoded once by FFmpeg and each frame's window is measured with
+    a Goertzel filter per band. No model, no paid API, no numpy.
+    """
+    progress = progress or (lambda value, message: None)
+    path = Path(audio).resolve()
+    if not path.is_file():
+        raise FileNotFoundError('음원 파일을 찾을 수 없습니다.')
+    bands = tuple(float(band) for band in bands)
+    try:
+        stat = path.stat()
+        stamp = (str(path), stat.st_size, stat.st_mtime_ns)
+    except OSError:
+        stamp = None
+    key = (stamp, round(float(fps), 3), int(rate), int(window), bands) if stamp else None
+    if cancel is not None and cancel.is_set():
+        raise Cancelled()
+    if key is not None and key in _SPECTRUM_CACHE:
+        return _SPECTRUM_CACHE[key]
+    progress(0, '음원 파형 분석 중')
+    samples = decode_mono_pcm(path, rate, cancel)
+    total = len(samples)
+    if total < window:
+        raise ValueError('음원이 너무 짧아 파형을 분석할 수 없습니다.')
+    seconds = float(duration) if duration and duration > 0 else total/rate
+    frames = max(1, int(round(seconds*fps)))
+    step = rate/fps
+    coefficients = tuple(2*math.cos(2*math.pi*band/rate) for band in bands)
+    # A Hann taper keeps a strong note from leaking into neighbouring bands.
+    taper = tuple(.5-.5*math.cos(2*math.pi*index/max(1, window-1)) for index in range(window))
+    raw = []
+    limit = max(1, total-window)
+    for index in range(frames):
+        if cancel is not None and cancel.is_set():
+            raise Cancelled()
+        center = int(index*step)
+        start = min(max(0, center-window//2), limit)
+        chunk = [sample*weight for sample, weight in zip(samples[start:start+window], taper)]
+        energies = []
+        for coefficient in coefficients:
+            first = second = 0.0
+            for sample in chunk:
+                current = sample + coefficient*first - second
+                second = first
+                first = current
+            power = first*first + second*second - coefficient*first*second
+            energies.append(math.sqrt(power if power > 0 else 0.0)/max(1, len(chunk)))
+        raw.append(energies)
+        if index % 30 == 0:
+            progress(min(99, int(index/max(1, frames)*100)), '음원 파형 분석 중')
+    spectrum = Spectrum(_normalise_bands(raw, len(bands)), fps, bands)
+    if key is not None:
+        _SPECTRUM_CACHE[key] = spectrum
+        _SPECTRUM_ORDER.append(key)
+        while len(_SPECTRUM_ORDER) > 2:
+            _SPECTRUM_CACHE.pop(_SPECTRUM_ORDER.pop(0), None)
+    progress(100, '음원 파형 분석 완료')
+    return spectrum
 
 
 def timeline(rows, duration, fps=30):
@@ -213,11 +431,69 @@ def phase_count(count):
 
 
 def phase_budget(cues):
-    """Per-cue cap, so a long song does not fill the disk with intermediate frames."""
+    """Per-cue cap kept for callers of stage 1; export now renders every frame."""
     return max(12, min(60, 1500 // max(1, cues)))
 
 
-def _lyrics_card(p, w, h, options, picture, accent, text, progress, adjacent, words=None, time=None):
+def transition_alpha(local, remaining, length):
+    """Smooth alpha 0..1 for a lyric line at its edges (fade / lyric card)."""
+    if length <= .45:
+        return 1.0
+    fade_in = min(FADE_IN_SECONDS, length*.35)
+    fade_out = min(FADE_OUT_SECONDS, length*.30)
+    alpha = 1.0
+    if local < fade_in:
+        alpha = min(alpha, max(0.0, local/fade_in))
+    if remaining < fade_out:
+        alpha = min(alpha, max(0.0, remaining/fade_out))
+    alpha = max(0.0, min(1.0, alpha))
+    return alpha*alpha*(3-2*alpha)
+
+
+def bar_values(spectrum, time, count=35):
+    if spectrum is None or time is None:
+        return None
+    try:
+        values = spectrum.bars(time, count)
+    except Exception:
+        return None
+    if not values or max(values) <= .01:
+        return None
+    return values
+
+
+def draw_bars(p, rect, colour, values=None, progress=0.0, count=35, gap=.34, mirror=False, alpha=255):
+    """Bars growing up from the bottom of rect.
+
+    With real band energy they follow the music; without it the same decorative
+    curve as before is drawn, so a song never renders an empty bar strip.
+    """
+    if rect.width() <= 0 or rect.height() <= 0 or count < 1:
+        return
+    if values is None:
+        values = [(0.2 + 0.8*abs(math.sin(i*.78+progress*4))*abs(math.cos(i*.23))) for i in range(count)]
+    base = QColor(colour)
+    step = rect.width()/count
+    width = max(1.0, step*(1-gap))
+    radius = max(1.0, min(width/2, rect.height()*.07))
+    p.setPen(Qt.NoPen)
+    for index in range(count):
+        value = max(0.0, min(1.0, float(values[index] if index < len(values) else 0.0)))
+        height = max(rect.height()*.10, value*rect.height())
+        x = rect.x() + index*step + (step-width)/2
+        shade = QColor(base)
+        shade.setAlpha(max(0, min(255, int(alpha*(.55+.45*value)))))
+        p.setBrush(shade)
+        p.drawRoundedRect(QRectF(x, rect.bottom()-height, width, height), radius, radius)
+        if mirror:
+            ghost = QColor(base)
+            ghost.setAlpha(max(0, min(255, int(alpha*.26*value))))
+            p.setBrush(ghost)
+            p.drawRoundedRect(QRectF(x, rect.bottom()+max(1., rect.height()*.05), width, height*.45), radius, radius)
+
+
+def _lyrics_card(p, w, h, options, picture, accent, text, progress, adjacent, words=None, time=None,
+                 spectrum=None, transition=1.0):
     # Reuse image for blurred background. QImage scaling is fast and offline.
     if picture is not None:
         small = picture.scaled(max(20,w//28),max(20,h//28),Qt.KeepAspectRatioByExpanding,Qt.SmoothTransformation)
@@ -261,39 +537,54 @@ def _lyrics_card(p, w, h, options, picture, accent, text, progress, adjacent, wo
     if '\n' in text and not nxt:
         parts=text.split('\n',1);text,nxt=parts[0],parts[1]
     fill=frame_fill(progress,words,time)
-    shares=((0.0,.28),(.28,.44),(.72,.28))
-    def row_rect(index):
-        top,share=shares[index]
-        return QRectF(panel.x(),panel.y()+panel.height()*top,panel.width(),panel.height()*share)
-    band=QRectF(panel.left()+panel.width()*.02,row_rect(1).top(),panel.width()*.96,row_rect(1).height())
-    highlight=QColor(accent);highlight.setAlpha(46)
-    p.setPen(Qt.NoPen);p.setBrush(highlight);p.drawRoundedRect(band,12*sc,12*sc)
-    channel=QRectF(band.left()+band.width()*.02,band.bottom()-max(6.,9*sc),band.width()*.96,max(3.,4*sc))
-    track=QColor(accent);track.setAlpha(70)
-    p.fillRect(channel,track)
-    if fill > 0:
-        p.fillRect(QRectF(channel.x(),channel.y(),channel.width()*fill,channel.height()),QColor(accent))
-        p.fillRect(QRectF(channel.x()+channel.width()*fill-max(1.,2*sc),channel.y()-max(1.,2*sc),
-                          max(2.,3*sc),channel.height()+max(2.,4*sc)),QColor('#ffffff'))
-    for i,line in enumerate((previous,nxt)):
-        if line:
-            area=row_rect(0 if i==0 else 2)
-            region=QRectF(area.x()+area.width()*.04,area.y(),area.width()*.92,area.height())
-            size=options['font_size']*sc*LYRIC_ADJACENT_RATIO
-            # A neighbour is a preview: shorten it rather than fail the whole frame.
-            for limit in (len(line),90,60,40):
-                try:
-                    draw_fitted(p,region,line if limit==len(line) else line[:limit].rstrip()+'…',options['font'],size,LYRIC_ADJACENT,False)
-                    break
-                except ValueError:
-                    continue
-    if text:
-        region=QRectF(band.x()+band.width()*.02,band.top()+band.height()*.06,band.width()*.96,band.height()*.76)
-        draw_karaoke(p,region,text,options['font'],options['font_size']*sc,QColor(LYRIC_CURRENT),
-                     QColor(255,255,255,LYRIC_BASE_ALPHA),fill,True,2)
+    # One opacity group for the lyric block: a line fades in and out as a whole.
+    p.save()
+    try:
+        p.setOpacity(max(0.0, min(1.0, float(transition))))
+        shares=((0.0,.28),(.28,.44),(.72,.28))
+        def row_rect(index):
+            top,share=shares[index]
+            return QRectF(panel.x(),panel.y()+panel.height()*top,panel.width(),panel.height()*share)
+        band=QRectF(panel.left()+panel.width()*.02,row_rect(1).top(),panel.width()*.96,row_rect(1).height())
+        highlight=QColor(accent);highlight.setAlpha(46)
+        p.setPen(Qt.NoPen);p.setBrush(highlight);p.drawRoundedRect(band,12*sc,12*sc)
+        channel=QRectF(band.left()+band.width()*.02,band.bottom()-max(6.,9*sc),band.width()*.96,max(3.,4*sc))
+        track=QColor(accent);track.setAlpha(70)
+        p.fillRect(channel,track)
+        if fill > 0:
+            p.fillRect(QRectF(channel.x(),channel.y(),channel.width()*fill,channel.height()),QColor(accent))
+            p.fillRect(QRectF(channel.x()+channel.width()*fill-max(1.,2*sc),channel.y()-max(1.,2*sc),
+                              max(2.,3*sc),channel.height()+max(2.,4*sc)),QColor('#ffffff'))
+        for i,line in enumerate((previous,nxt)):
+            if line:
+                area=row_rect(0 if i==0 else 2)
+                region=QRectF(area.x()+area.width()*.04,area.y(),area.width()*.92,area.height())
+                size=options['font_size']*sc*LYRIC_ADJACENT_RATIO
+                # A neighbour is a preview: shorten it rather than fail the whole frame.
+                for limit in (len(line),90,60,40):
+                    try:
+                        draw_fitted(p,region,line if limit==len(line) else line[:limit].rstrip()+'…',options['font'],size,LYRIC_ADJACENT,False)
+                        break
+                    except ValueError:
+                        continue
+        if text:
+            region=QRectF(band.x()+band.width()*.02,band.top()+band.height()*.06,band.width()*.96,band.height()*.76)
+            draw_karaoke(p,region,text,options['font'],options['font_size']*sc,QColor(LYRIC_CURRENT),
+                         QColor(255,255,255,LYRIC_BASE_ALPHA),fill,True,2)
+    finally:
+        p.restore()
+    # Real band energy under the lyric column (landscape) or above it (portrait).
+    values = bar_values(spectrum, time, 28)
+    if values:
+        if w >= h:
+            strip = QRectF(panel.x(), panel.bottom()+h*.012, panel.width(), h*.042)
+        else:
+            strip = QRectF(panel.x(), panel.top()-h*.034, panel.width(), h*.024)
+        draw_bars(p, strip, accent, values, 0.0, 28, .45, False, 175)
 
 
-def render_frame(text, options, picture=None, progress=0.0, adjacent=None, words=None, time=None):
+def render_frame(text, options, picture=None, progress=0.0, adjacent=None, words=None, time=None,
+                 spectrum=None, transition=1.0):
     options = settings(options)
     w, h = SIZES[options['size']]
     scale = min(w, h)/720
@@ -303,7 +594,8 @@ def render_frame(text, options, picture=None, progress=0.0, adjacent=None, words
     try:
         design = CATALOG[options['template']]
         if design['layout'] == 'lyricscard':
-            _lyrics_card(p,w,h,options,picture,design['accent'],text,progress,adjacent,words,time)
+            _lyrics_card(p,w,h,options,picture,design['accent'],text,progress,adjacent,words,time,
+                         spectrum,transition)
             return image
         light = design['palette'] == 'light'
         image_color, ink, accent = design['background'], design['ink'], design['accent']
@@ -368,37 +660,77 @@ def render_frame(text, options, picture=None, progress=0.0, adjacent=None, words
         draw_fitted(p,title_box,options['title'],options['font'],(48 if layout=='poster' else 30)*scale,ink,True,align)
         draw_fitted(p,artist_box,options['artist'],options['font'],20*scale,accent,False,align)
         mode = design['style']
-        if mode == 'motion':
-            # Large typography without assuming word-level alignment.
-            draw_fitted(p,box,text,options['font'],min(100, int(options['font_size']*1.5))*scale,ink,True,align)
-        else:
-            draw_fitted(p,box,text,options['font'],options['font_size']*scale,ink,True,align)
+        p.save()
+        try:
+            p.setOpacity(max(0.0, min(1.0, float(transition))))
+            if mode == 'motion':
+                # Large typography without assuming word-level alignment.
+                draw_fitted(p,box,text,options['font'],min(100, int(options['font_size']*1.5))*scale,ink,True,align)
+            else:
+                draw_fitted(p,box,text,options['font'],options['font_size']*scale,ink,True,align)
+        finally:
+            p.restore()
         if mode == 'karaoke' and text:
             # Frame accurate line progress; no inaccurate word/phoneme claims.
             bar = QRectF(margin, h*.88, w-2*margin, max(5, 9*scale))
             p.fillRect(bar,QColor(ink))
             p.fillRect(QRectF(bar.x(),bar.y(),bar.width()*max(0,min(1,progress)),bar.height()),QColor(accent))
         if mode == 'visualizer':
-            # Decorative bars rather than claiming real spectrum analysis.
-            p.setPen(Qt.NoPen)
-            for index in range(35):
-                magnitude = (0.2 + 0.8 * abs(math.sin(index*.78+progress*4)) * abs(math.cos(index*.23)))
-                height = magnitude*h*.055
-                x = margin + (w-2*margin)*index/35
-                p.fillRect(QRectF(x,h*.84-height,(w-2*margin)/50,height),QColor(accent))
+            # Real band energy when the audio was analysed; decorative otherwise.
+            bars = QRectF(margin, h*.785, w-2*margin, h*.055)
+            draw_bars(p, bars, accent, bar_values(spectrum, time, 35), progress, 35, .34, True)
         if layout not in ('frame','split'):
             p.fillRect(QRectF(margin,h*.92,w-2*margin,max(1,scale)),QColor(accent))
     finally: p.end()
     return image
 
 
-def export_video(audio, rows, duration, options, destination, cancel=None, progress=None):
+def frame_bytes(image):
+    """Raw BGRA bytes for the FFmpeg rawvideo pipe (Qt ARGB32 is BGRA in memory)."""
+    if image.format() != QImage.Format_ARGB32:
+        image = image.convertToFormat(QImage.Format_ARGB32)
+    width, height = image.width(), image.height()
+    stride = image.bytesPerLine()
+    expected = width*height*4
+    data = image.constBits()
+    if stride == width*4 and len(data) >= expected:
+        return bytes(data[:expected])
+    view = memoryview(data)
+    result = bytearray()
+    for row in range(height):
+        offset = row*stride
+        result += view[offset:offset+width*4]
+    return bytes(result)
+
+
+def _segment_plan(segments, cues, design):
+    """Per-timeline-segment text, word timings and neighbour lines (fixed per cue)."""
+    plan, cue_index = [], -1
+    for position, (start, end, text) in enumerate(segments):
+        row = None
+        if text:
+            cue_index += 1
+            row = cues[cue_index]
+        previous = next((segments[j][2] for j in range(position-1, -1, -1) if segments[j][2]), '')
+        following = next((segments[j][2] for j in range(position+1, len(segments)) if segments[j][2]), '')
+        plan.append(dict(start=start, end=end, text=text, row=row,
+                         adjacent=(previous, following) if design['layout'] == 'lyricscard' else None))
+    return plan
+
+
+def export_video(audio, rows, duration, options, destination, cancel=None, progress=None, spectrum=None):
+    """Render all frames at 30fps and stream raw BGRA straight into FFmpeg.
+
+    No thousands of intermediate PNGs on disk: one frame is rendered, written to
+    the encoder's stdin and dropped. Progress reporting, immediate cancellation,
+    atomic `os.replace` and the preserved `errors.txt` contract are unchanged.
+    """
     cancel = cancel or threading.Event()
     progress = progress or (lambda value, message: None)
     options = settings(options)
-    segments = timeline(rows, duration)
+    fps = FPS
+    segments = timeline(rows, duration, fps)
     cues = [r for r in rows if r['text'].strip()]
-    budget = phase_budget(len(cues))
     audio = Path(audio).resolve(); target = Path(destination).resolve()
     if not audio.is_file(): raise FileNotFoundError('음원 파일을 찾을 수 없습니다.')
     if audio == target: raise ValueError('음원과 출력 파일의 경로가 같습니다.')
@@ -406,78 +738,87 @@ def export_video(audio, rows, duration, options, destination, cancel=None, progr
         raise ValueError('배경 이미지와 출력 경로가 같습니다.')
     ffmpeg = find_ffmpeg()
     picture = background_image(options['background'])
+    design = CATALOG[options['template']]
+    fades = design['style'] == 'fade' or design['layout'] == 'lyricscard'
+    width, height = SIZES[options['size']]
+    total = max(1, int(round(duration*fps)))
+    plan = _segment_plan(segments, cues, design)
     if cancel.is_set(): raise Cancelled()
-    flags = subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0
+    if spectrum is None:
+        try:
+            spectrum = analyze_spectrum(audio, duration, fps=fps, cancel=cancel,
+                progress=lambda value, message: progress(min(2, int(value*2/100)), message))
+        except Cancelled:
+            raise
+        except Exception:
+            # Bars fall back to their decorative curve; never lose the video for it.
+            spectrum = None
+    if cancel.is_set(): raise Cancelled()
+    flags = _no_window()
     # Staging beside the destination permits atomic replacement on the same volume.
     with tempfile.TemporaryDirectory(prefix='lyrics-video-', dir=target.parent) as tmp:
         folder = Path(tmp)
-        manifest = ['ffconcat version 1.0']
-        cache = {}
-        cue_index = -1
-        for i, (start, end, text) in enumerate(segments):
-            if cancel.is_set(): raise Cancelled()
-            source = None
-            if text:
-                cue_index += 1
-                source = cues[cue_index]
-            words = source.get('words') if source else None
-            count = end-start
-            design = CATALOG[options['template']]
-            mode = design['style']
-            animated = bool(text) and (mode in ('karaoke', 'visualizer', 'fade', 'motion') or design['layout'] == 'lyricscard')
-            phases = min(phase_count(count), budget) if animated else 1
-            for phase in range(phases):
-                if cancel.is_set(): raise Cancelled()
-                begin = start + round(count*phase/phases)
-                finish = start + round(count*(phase+1)/phases)
-                if finish <= begin: continue
-                portion = (phase+.5)/phases if phases > 1 else 0.0
-                # Midpoint of the phase in seconds: word timestamps are absolute there.
-                moment = (begin + (finish-begin)/2)/30
-                fill = frame_fill(portion, words, moment)
-                previous = next((segments[j][2] for j in range(i-1,-1,-1) if segments[j][2]), '')
-                following = next((segments[j][2] for j in range(i+1,len(segments)) if segments[j][2]), '')
-                adjacent = (previous, following) if design['layout']=='lyricscard' else None
-                key = (text, round(portion, 4), round(fill, 4), adjacent)
-                if key not in cache:
-                    name = f'frame{len(cache):05d}.png'
-                    if not render_frame(text, options, picture, portion, adjacent, words, moment).save(str(folder/name)):
-                        raise OSError('영상용 이미지를 저장하지 못했습니다. 디스크 공간을 확인하세요.')
-                    cache[key] = name
-                manifest.extend([f"file '{cache[key]}'", 'option framerate 30', f'duration {(finish-begin)/30:.9f}'])
-                last_frame = cache[key]
-            progress(int((i+1)/len(segments)*15), '가사 화면 준비 중')
-        manifest.extend([f"file '{last_frame}'", 'option framerate 30'])
-        (folder/'frames.txt').write_text('\n'.join(manifest)+'\n', encoding='ascii')
         output = folder/'video.mp4'
-        args = [ffmpeg, '-hide_banner', '-loglevel', 'error', '-nostdin', '-y',
-                '-f', 'concat', '-safe', '0', '-i', 'frames.txt', '-i', str(audio),
-                '-map', '0:v:0', '-map', '1:a:0', '-map_metadata', '-1',
-                '-vf', 'fps=30', '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20',
-                '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-b:a', '192k',
-                '-t', f'{duration:.6f}', '-movflags', '+faststart', '-progress', 'progress.txt', str(output)]
-        with (folder/'errors.txt').open('wb') as errors:
-            proc = subprocess.Popen(args, cwd=folder, stdout=subprocess.DEVNULL, stderr=errors, creationflags=flags)
+        errors_path = folder/'errors.txt'
+        command = [ffmpeg, '-hide_banner', '-loglevel', 'error', '-nostdin', '-y',
+                   '-f', 'rawvideo', '-pix_fmt', 'bgra', '-s', f'{width}x{height}', '-r', str(fps),
+                   '-i', 'pipe:0', '-i', str(audio),
+                   '-map', '0:v:0', '-map', '1:a:0', '-map_metadata', '-1',
+                   '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20', '-pix_fmt', 'yuv420p',
+                   '-c:a', 'aac', '-b:a', '192k', '-t', f'{duration:.6f}',
+                   '-movflags', '+faststart', '-progress', 'progress.txt', str(output)]
+        with errors_path.open('wb') as errors:
+            proc = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                                    stderr=errors, cwd=folder, creationflags=flags)
+            broken = False
+            index = 0
             try:
-                while proc.poll() is None:
-                    if cancel.wait(.15):
-                        proc.terminate()
-                        try: proc.wait(timeout=5)
-                        except subprocess.TimeoutExpired: proc.kill(); proc.wait()
-                        raise Cancelled()
-                    report = folder/'progress.txt'
-                    if report.exists():
+                for frame_index in range(total):
+                    if cancel.is_set(): raise Cancelled()
+                    while index+1 < len(plan) and frame_index >= plan[index]['end']:
+                        index += 1
+                    item = plan[index]
+                    start, end = item['start'], item['end']
+                    moment = (frame_index+.5)/fps
+                    alpha = 1.0
+                    if fades and item['text']:
+                        alpha = transition_alpha(moment-start/fps, end/fps-moment, (end-start)/fps)
+                    portion = (frame_index-start+.5)/max(1, end-start)
+                    words = item['row'].get('words') if item['row'] else None
+                    image = render_frame(item['text'], options, picture, portion,
+                                         item['adjacent'], words, moment, spectrum, alpha)
+                    try:
+                        proc.stdin.write(frame_bytes(image))
+                    except (BrokenPipeError, OSError, ValueError):
+                        broken = True
+                        break
+                    if proc.poll() is not None:
+                        broken = True
+                        break
+                    if frame_index % 10 == 0:
+                        progress(2+int(frame_index/total*96), '프레임 렌더링 중')
+                if not proc.stdin.closed:
+                    try: proc.stdin.close()
+                    except (BrokenPipeError, OSError, ValueError): broken = True
+                if broken:
+                    proc.wait()
+                else:
+                    while proc.poll() is None:
+                        if cancel.is_set(): raise Cancelled()
                         try:
-                            lines = report.read_text(encoding='utf8').splitlines()
-                            values = [int(line.split('=',1)[1]) for line in lines if line.startswith('out_time_us=') and line.split('=',1)[1].lstrip('-').isdigit()]
-                            if values: progress(min(99, 15+int(max(values)/1_000_000/duration*84)), 'MP4 인코딩 중')
-                        except OSError: pass
+                            if proc.wait(timeout=.15) is not None: break
+                        except subprocess.TimeoutExpired:
+                            continue
+                if cancel.is_set(): raise Cancelled()
             finally:
-                if proc.poll() is None: proc.kill(); proc.wait()
-        if cancel.is_set(): raise Cancelled()
+                if proc.poll() is None:
+                    proc.kill(); proc.wait()
+                if not proc.stdin.closed:
+                    try: proc.stdin.close()
+                    except (BrokenPipeError, OSError, ValueError): pass
         if proc.returncode or not output.is_file():
-            detail = (folder/'errors.txt').read_text(encoding='utf8', errors='replace')[-3000:]
-            raise RuntimeError('영상 내보내기 실패:\n' + detail)
+            detail = errors_path.read_text(encoding='utf8', errors='replace')[-3000:]
+            raise RuntimeError('영상 내보내기 실패:\n' + (detail or f'FFmpeg 종료 코드 {proc.returncode}'))
         os.replace(output, target)
         progress(100, '영상 저장 완료')
     return str(target)

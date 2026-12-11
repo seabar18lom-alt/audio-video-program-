@@ -1,13 +1,27 @@
 import copy
+import math
 import threading
+import time
 from pathlib import Path
-from PySide6.QtCore import Qt, QThread, Signal, QTimer, QSize
+from PySide6.QtCore import Qt, QThread, Signal, QTimer, QSize, QUrl
 from PySide6.QtGui import QPixmap, QFont, QIcon
+from PySide6.QtMultimedia import QMediaPlayer, QAudioOutput
 from PySide6.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QFormLayout, QWidget,
     QLabel, QPushButton, QComboBox, QLineEdit, QSpinBox, QFontComboBox, QFileDialog,
     QProgressBar, QMessageBox, QScrollArea, QToolButton, QButtonGroup, QListWidget,
-    QListWidgetItem, QListView, QSplitter, QSizePolicy, QGridLayout)
+    QListWidgetItem, QListView, QSplitter, QSizePolicy, QGridLayout, QSlider)
 from . import video
+
+
+# Live preview threads outlive a closed dialog, so they keep their own reference.
+_SPECTRUM_THREADS = set()
+
+
+def clock_text(seconds):
+    if seconds is None or not isinstance(seconds, (int, float)) or not math.isfinite(seconds) or seconds < 0:
+        seconds = 0
+    total = int(round(seconds))
+    return f'{total//60}:{total%60:02d}'
 
 
 class VideoWorker(QThread):
@@ -29,16 +43,44 @@ class VideoWorker(QThread):
         except Exception as exc: self.failed.emit(str(exc))
 
 
+class SpectrumWorker(QThread):
+    """Offline band analysis for the live preview, off the UI thread."""
+
+    ready = Signal(object)
+    failed = Signal(str)
+
+    def __init__(self, audio, duration, parent=None):
+        super().__init__(parent)
+        self.audio, self.duration = audio, duration
+        self.cancel = threading.Event()
+
+    def run(self):
+        try:
+            self.ready.emit(video.analyze_spectrum(self.audio, self.duration, cancel=self.cancel))
+        except video.Cancelled:
+            pass
+        except Exception as exc:
+            self.failed.emit(str(exc))
+
+
 class VideoDialog(QDialog):
     options_changed = Signal(dict)
 
     def __init__(self, audio, rows, duration, options, parent=None):
         super().__init__(parent)
-        self.audio, self.rows, self.duration = audio, copy.deepcopy(rows), duration
+        self.audio, self.rows, self.duration = audio, copy.deepcopy(rows), duration or 0
         self.options = video.settings(options)
         self.picture = None
         self.picture_path = None
         self.worker = None
+        self.spectrum = None
+        self.spectrum_worker = None
+        self.spectrum_error = ''
+        self.playing = False
+        self.position_seconds = 0.0
+        self.clock_origin = time.monotonic()
+        self.last_player_position = None
+        self.clock_fallback = False
         self.setWindowTitle('영상 스튜디오 · 스타일과 템플릿')
         self.resize(1180, 850)
         main = QVBoxLayout(self)
@@ -74,10 +116,24 @@ class VideoDialog(QDialog):
         splitter.addWidget(left)
         right = QWidget(); right_layout = QVBoxLayout(right); right_layout.setContentsMargins(4,0,0,0)
         self.preview_title = QLabel(); right_layout.addWidget(self.preview_title)
-        self.preview = QLabel(); self.preview.setAlignment(Qt.AlignCenter); self.preview.setMinimumSize(240,210)
+        self.preview = QLabel(); self.preview.setAlignment(Qt.AlignCenter); self.preview.setMinimumSize(240,180)
         self.preview.setSizePolicy(QSizePolicy.Ignored,QSizePolicy.Expanding)
         self.preview.setStyleSheet('background: #151c25; border-radius: 8px;')
         right_layout.addWidget(self.preview,1)
+        # Live preview: the song plays while every line, highlight and bar follows it.
+        playback = QWidget(); play_row = QHBoxLayout(playback); play_row.setContentsMargins(0,0,0,0)
+        self.play_button = QPushButton('▶ 싱크 미리보기'); self.play_button.setMinimumWidth(132)
+        self.play_button.setToolTip('음원을 재생하면서 가사 전환·하이라이트·파형을 실시간으로 확인합니다.')
+        self.play_button.clicked.connect(self.toggle_sync_preview)
+        self.seek = QSlider(Qt.Horizontal); self.seek.setRange(0, max(0, int(round(duration*1000))))
+        self.seek.setSingleStep(250); self.seek.setPageStep(1000)
+        self.seek.setToolTip('재생 위치로 이동')
+        self.seek.sliderMoved.connect(self.seek_preview)
+        self.seek.sliderReleased.connect(self.seek_committed)
+        self.time_label = QLabel(f'0:00 / {clock_text(duration)}')
+        self.time_label.setMinimumWidth(96); self.time_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        play_row.addWidget(self.play_button); play_row.addWidget(self.seek, 1); play_row.addWidget(self.time_label)
+        right_layout.addWidget(playback)
         self.form_widget = QWidget(); form = QGridLayout(self.form_widget)
         form.setContentsMargins(0,4,0,4); form.setHorizontalSpacing(8); form.setVerticalSpacing(8)
         self.template = QComboBox(self); self.template.hide()
@@ -122,6 +178,22 @@ class VideoDialog(QDialog):
         self.cancel_button = QPushButton('내보내기 취소'); self.cancel_button.setEnabled(False); self.cancel_button.clicked.connect(self.cancel_export)
         self.close_button = QPushButton('닫기'); self.close_button.clicked.connect(self.reject)
         for button in (self.export_button, self.cancel_button, self.close_button): bottom.addWidget(button)
+        # Player and 30fps preview clock for the live sync preview.
+        self.player = QMediaPlayer(self)
+        self.audio_output = QAudioOutput(self)
+        self.audio_output.setVolume(.8)
+        self.player.setAudioOutput(self.audio_output)
+        self.player.positionChanged.connect(self.player_position)
+        self.player.durationChanged.connect(self.player_duration)
+        self.player.playbackStateChanged.connect(self.player_state)
+        self.player.errorOccurred.connect(self.player_error)
+        self.tick_timer = QTimer(self); self.tick_timer.setInterval(33)
+        self.tick_timer.timeout.connect(self.tick_preview)
+        if self.has_audio():
+            self.player.setSource(QUrl.fromLocalFile(str(Path(self.audio).resolve())))
+        else:
+            self.play_button.setEnabled(False)
+            self.play_button.setToolTip('음원을 연 뒤 사용할 수 있습니다.')
         self.debounce = QTimer(self); self.debounce.setSingleShot(True); self.debounce.setInterval(180)
         self.debounce.timeout.connect(self.update_preview)
         self.template.currentIndexChanged.connect(self.template_changed)
@@ -131,6 +203,225 @@ class VideoDialog(QDialog):
         self.populate_gallery()
         QTimer.singleShot(0, self.update_preview)
 
+    # ---------------------------------------------------------------- live preview
+    def has_audio(self):
+        return bool(self.audio) and Path(self.audio).is_file()
+
+    def clock_position(self):
+        elapsed = time.monotonic() - self.clock_origin
+        limit = float(self.duration) if self.duration and self.duration > 0 else elapsed + 1
+        return max(0.0, min(limit, elapsed))
+
+    def timed_rows(self):
+        return [i for i, row in enumerate(self.rows)
+                if row['text'].strip() and row.get('start') is not None]
+
+    def active_row(self, moment):
+        """Index of the lyric line that is singing at `moment`, if any."""
+        index = None
+        for i in self.timed_rows():
+            if float(self.rows[i]['start']) <= moment + 1e-6:
+                index = i
+        return index
+
+    def cue_span(self, index):
+        """Start and end (seconds) of one line, bounded by the next line and the song."""
+        row = self.rows[index]
+        start = float(row['start'])
+        following = None
+        for i in self.timed_rows():
+            if i > index:
+                following = float(self.rows[i]['start'])
+                break
+        end = float(self.duration) if self.duration and self.duration > 0 else start + 3
+        if following is not None:
+            end = min(end, following)
+        if row.get('end') is not None:
+            end = min(end, float(row['end']))
+        if end <= start:
+            end = start + .5
+        return start, end
+
+    def neighbours(self, index):
+        previous = next((self.rows[j]['text'] for j in range(index-1, -1, -1) if self.rows[j]['text'].strip()), '')
+        following = next((self.rows[j]['text'] for j in range(index+1, len(self.rows)) if self.rows[j]['text'].strip()), '')
+        return previous, following
+
+    def frame_at(self, moment, options=None):
+        """The frame the MP4 would show at `moment` seconds."""
+        options = options or self.read_options()
+        index = self.active_row(moment)
+        text, words, adjacent, portion, alpha = '', None, ('', ''), 0.0, 1.0
+        if index is not None:
+            start, end = self.cue_span(index)
+            if start <= moment < end:
+                row = self.rows[index]
+                text = row['text']; words = row.get('words')
+                portion = max(0.0, min(1.0, (moment-start)/max(1e-6, end-start)))
+                adjacent = self.neighbours(index)
+                design = video.CATALOG[options['template']]
+                if design['style'] == 'fade' or design['layout'] == 'lyricscard':
+                    alpha = video.transition_alpha(moment-start, end-moment, end-start)
+            else:
+                adjacent = self.neighbours(index)
+        return video.render_frame(text, options, self.picture, portion, adjacent, words, moment,
+                                  self.spectrum, alpha)
+
+    def show_frame(self, image):
+        self.preview.setPixmap(QPixmap.fromImage(image).scaled(
+            max(100, self.preview.width()-12), max(100, self.preview.height()-12),
+            Qt.KeepAspectRatio, Qt.SmoothTransformation))
+
+    def render_playback(self, moment):
+        try:
+            options = self.read_options()
+            if options['background'] != self.picture_path:
+                self.picture = video.background_image(options['background']); self.picture_path = options['background']
+            self.show_frame(self.frame_at(moment, options))
+            self.preview_title.setText(video.TEMPLATES[options['template']] + ' · 실시간 싱크 미리보기')
+        except Exception as exc:
+            self.status.setText(str(exc))
+
+    def tick_preview(self):
+        if not self.playing: return
+        player_position = self.player.position()/1000
+        if self.last_player_position is not None and player_position > self.last_player_position + 1e-6:
+            if self.clock_fallback:
+                self.clock_fallback = False
+            self.position_seconds = player_position
+            self.clock_origin = time.monotonic() - player_position
+        else:
+            self.position_seconds = self.clock_position()
+            if self.last_player_position is not None:
+                self.clock_fallback = True
+        self.last_player_position = player_position
+        end = float(self.duration) if self.duration and self.duration > 0 else None
+        if end and self.position_seconds >= end:
+            self.position_seconds = end
+            self.render_playback(end - 1e-3)
+            self.finish_playback()
+            return
+        self.render_playback(self.position_seconds)
+        self.seek.blockSignals(True); self.seek.setValue(int(self.position_seconds*1000)); self.seek.blockSignals(False)
+        total = self.player.duration()/1000 or self.duration
+        self.time_label.setText(f'{clock_text(self.position_seconds)} / {clock_text(total)}')
+
+    def finish_playback(self):
+        self.playing = False
+        self.tick_timer.stop()
+        self.player.stop()
+        self.last_player_position = None
+        self.play_button.setText('▶ 처음부터 재생')
+        self.status.setText('미리보기가 끝까지 재생되었습니다. ▶를 누르면 처음부터 다시 재생합니다.')
+
+    def toggle_sync_preview(self):
+        if self.playing: self.pause_sync_preview()
+        else: self.start_sync_preview()
+
+    def start_sync_preview(self):
+        if not self.has_audio():
+            self.status.setText('음원을 먼저 열어야 실시간 미리보기를 재생할 수 있습니다.')
+            return
+        if self.duration and self.position_seconds >= float(self.duration) - .05:
+            self.position_seconds = 0.0
+            self.player.setPosition(0)
+        self.debounce.stop()
+        self.playing = True
+        self.clock_fallback = False
+        self.last_player_position = None
+        self.clock_origin = time.monotonic() - self.position_seconds
+        if self.spectrum is None: self.start_spectrum()
+        self.player.play()
+        self.tick_timer.start()
+        self.play_button.setText('⏸ 일시정지')
+        note = ' · 음원 파형 분석 중…' if self.spectrum is None else ''
+        self.status.setText('실시간 싱크 미리보기 재생 중' + note)
+
+    def pause_sync_preview(self):
+        if not self.playing: return
+        self.playing = False
+        self.tick_timer.stop()
+        self.player.pause()
+        self.last_player_position = None
+        self.play_button.setText('▶ 이어서 재생')
+        self.status.setText('미리보기를 일시정지했습니다.')
+
+    def stop_sync_preview(self):
+        """Always called before export or closing: no player or timer left running."""
+        was_playing = self.playing
+        self.playing = False
+        self.tick_timer.stop()
+        if self.player.playbackState() != QMediaPlayer.PlaybackState.StoppedState:
+            self.player.stop()
+        self.last_player_position = None
+        self.position_seconds = 0.0
+        self.clock_origin = time.monotonic()
+        self.play_button.setText('▶ 싱크 미리보기')
+        return was_playing
+
+    def seek_preview(self, value):
+        moment = value/1000
+        self.position_seconds = moment
+        self.clock_origin = time.monotonic() - moment
+        self.last_player_position = None
+        total = self.player.duration()/1000 or self.duration
+        self.time_label.setText(f'{clock_text(moment)} / {clock_text(total)}')
+        self.render_playback(moment)
+
+    def seek_committed(self):
+        moment = self.seek.value()/1000
+        self.position_seconds = moment
+        self.clock_origin = time.monotonic() - moment
+        if self.playing: self.player.setPosition(int(moment*1000))
+
+    def player_position(self, position):
+        if self.seek.isSliderDown(): return
+        self.seek.blockSignals(True); self.seek.setValue(int(position)); self.seek.blockSignals(False)
+        if not self.playing:
+            moment = position/1000
+            self.position_seconds = moment
+            self.clock_origin = time.monotonic() - moment
+            self.render_playback(moment)
+            total = self.player.duration()/1000 or self.duration
+            self.time_label.setText(f'{clock_text(moment)} / {clock_text(total)}')
+
+    def player_duration(self, milliseconds):
+        if milliseconds > 0:
+            self.seek.setMaximum(int(milliseconds))
+
+    def player_state(self, state):
+        if state == QMediaPlayer.PlaybackState.PlayingState:
+            if self.playing: self.play_button.setText('⏸ 일시정지')
+        elif state == QMediaPlayer.PlaybackState.PausedState and self.playing:
+            self.play_button.setText('▶ 이어서 재생')
+
+    def player_error(self, *_):
+        message = self.player.errorString() or '알 수 없는 오류'
+        self.status.setText('음원 재생 오류: ' + message + ' · 화면 미리보기만 계속합니다.')
+
+    def start_spectrum(self):
+        if self.spectrum_worker is not None and self.spectrum_worker.isRunning(): return
+        if not self.has_audio(): return
+        worker = SpectrumWorker(self.audio, self.duration)
+        worker.ready.connect(self.spectrum_ready)
+        worker.failed.connect(self.spectrum_failed)
+        worker.finished.connect(lambda item=worker: _SPECTRUM_THREADS.discard(item))
+        _SPECTRUM_THREADS.add(worker)
+        self.spectrum_worker = worker
+        worker.start()
+
+    def spectrum_ready(self, spectrum):
+        self.spectrum = spectrum
+        if self.playing:
+            self.render_playback(self.position_seconds)
+            self.status.setText('실시간 싱크 미리보기 재생 중 · 실제 음원 파형 반영')
+
+    def spectrum_failed(self, message):
+        self.spectrum_error = message
+        if self.playing:
+            self.status.setText('파형 분석을 건너뜁니다: ' + message)
+
+    # ---------------------------------------------------------------- studio
     def choose_style(self, family):
         if family == self.active_style: return
         self.style_choices[self.active_style] = self.template.currentData()
@@ -208,12 +499,16 @@ class VideoDialog(QDialog):
             self.preview_title.setText(video.TEMPLATES[options['template']] + ' · 내 영상 미리보기')
             if options['background'] != self.picture_path:
                 self.picture = video.background_image(options['background']); self.picture_path = options['background']
+            if self.playing:
+                # The live preview owns the label while the song is playing.
+                self.render_playback(self.position_seconds)
+                return
             words, moment = self.preview_moment()
             image = video.render_frame(self.cue.currentData() or '', options, self.picture, .45,
                                        self.preview_neighbours(), words, moment)
-            self.preview.setPixmap(QPixmap.fromImage(image).scaled(max(100,self.preview.width()-12), max(100,self.preview.height()-12), Qt.KeepAspectRatio, Qt.SmoothTransformation))
+            self.show_frame(image)
             if not self.worker or not self.worker.isRunning():
-                self.status.setText('미리보기 · 영상에서도 같은 디자인으로 표시됩니다. 가사 전환은 프레임 단위로 반올림됩니다.')
+                self.status.setText('미리보기 · ▶ 싱크 미리보기로 음원에 맞춰 재생해 볼 수 있습니다.')
         except Exception as exc:
             self.preview.clear(); self.status.setText(str(exc))
 
@@ -238,7 +533,9 @@ class VideoDialog(QDialog):
         # resolve to a different existing path, so confirm that case explicitly.
         if Path(path).exists():
             if QMessageBox.question(self, '기존 영상 교체', '이 파일을 새 영상으로 교체할까요? 실패하거나 취소하면 기존 파일을 유지합니다.') != QMessageBox.Yes: return
-        self.debounce.stop(); self.options_changed.emit(options)
+        self.debounce.stop()
+        self.stop_sync_preview()
+        self.options_changed.emit(options)
         self.form_widget.setEnabled(False); self.style_bar.setEnabled(False); self.gallery.setEnabled(False)
         self.export_button.setEnabled(False); self.close_button.setEnabled(False)
         self.cancel_button.setEnabled(True); self.progress.setValue(0)
@@ -266,8 +563,10 @@ class VideoDialog(QDialog):
     def reject(self):
         if self.worker and self.worker.isRunning():
             self.cancel_export(); return
+        self.stop_sync_preview()
         self.options_changed.emit(self.read_options()); super().reject()
 
     def closeEvent(self, event):
         if self.worker and self.worker.isRunning(): self.cancel_export(); event.ignore(); return
+        self.stop_sync_preview()
         self.options_changed.emit(self.read_options()); super().closeEvent(event)
