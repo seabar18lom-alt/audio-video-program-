@@ -1,4 +1,11 @@
-"""Template renderer and atomic CPU H.264 export. No model downloads."""
+"""Template rendering (via `lyricsync.renderers`) and atomic H.264 export.
+
+Stage 3 moves the per-template drawing into `renderers.py` and adds an encoder
+choice (`auto` / `cpu` / `nvenc`), while keeping the stage 1/2 contract: the
+same `render_frame` signature, every frame drawn at 30fps and streamed straight
+into FFmpeg, and an interrupted export that leaves the previous file untouched.
+No model downloads, no paid API.
+"""
 from __future__ import annotations
 import math
 import os
@@ -10,23 +17,33 @@ import tempfile
 import threading
 from array import array
 from pathlib import Path
-from PySide6.QtCore import Qt, QRectF, QPointF
-from PySide6.QtGui import QImage, QImageReader, QPainter, QColor, QFont, QFontMetricsF, QLinearGradient, QPen, QPainterPath
+from PySide6.QtGui import QImage, QImageReader, QPainter, QColor
 from .project import validate
 from .template_catalog import STYLES, CATALOG, LAYOUT_LABELS
+from .renderers import (FADE_IN_SECONDS, FADE_OUT_SECONDS, LYRIC_ADJACENT, LYRIC_ADJACENT_RATIO,
+                        LYRIC_BASE_ALPHA, LYRIC_CURRENT, RENDERERS, RenderContext, bar_values,
+                        draw_bars, draw_fitted, draw_karaoke, fit_lyric, frame_fill,
+                        karaoke_fraction, register_renderer, renderer_for, transition_alpha)
+
 
 TEMPLATES = {key: value['label'] for key, value in CATALOG.items()}
 SIZES = {'가로 HD · 1280×720': (1280, 720), '가로 FHD · 1920×1080': (1920, 1080),
          '세로 쇼츠 · 720×1280': (720, 1280), '세로 FHD · 1080×1920': (1080, 1920),
          '정사각 · 1080×1080': (1080, 1080)}
 DEFAULTS = dict(template='ytlyrics', size='가로 HD · 1280×720', title='', artist='',
-                font='Malgun Gothic', font_size=48, background='')
+                font='Malgun Gothic', font_size=48, background='', encoder='auto')
 
-# Lyric card contrast: one crisp current line, calmer and smaller neighbours.
-LYRIC_CURRENT = '#ffffff'
-LYRIC_ADJACENT = '#9ea6b2'
-LYRIC_ADJACENT_RATIO = .70
-LYRIC_BASE_ALPHA = 64
+# `auto` keeps a saved project working on a machine without an NVIDIA GPU: the
+# project stores the choice, not the encoder that happened to run last time.
+ENCODERS = ('auto', 'cpu', 'nvenc')
+ENCODER_LABELS = {
+    'auto': '자동 · NVENC가 되면 GPU, 실패하면 CPU',
+    'cpu': 'CPU · libx264 (가장 안전)',
+    'nvenc': 'GPU · NVENC (RTX 3060 등)',
+}
+NVENC_CODEC = 'h264_nvenc'
+CPU_CODEC = 'libx264'
+ENCODER_SHORT = {'auto': '자동', 'cpu': 'CPU', 'nvenc': 'NVENC'}
 
 # Every frame of the video is rendered, so the whole song plays at a true 30fps.
 FPS = 30
@@ -40,11 +57,6 @@ SPECTRUM_FLOOR = 26         # dB of dynamic range kept per band
 SPECTRUM_SILENT = -42       # a band quieter than this never lights up
 SPECTRUM_GATE = 26          # dB below the loudest band at that frame: silent
 SPECTRUM_GATE_RAMP = 10     # dB ramp from that gate up to full height
-
-# Lyric line cross-fade for the fade and lyric-card styles.
-FADE_IN_SECONDS = .32
-FADE_OUT_SECONDS = .24
-
 
 class Cancelled(Exception): pass
 
@@ -60,6 +72,9 @@ def settings(value=None):
         raise ValueError('글자 크기는 20~100이어야 합니다.')
     for key in ('title', 'artist', 'font', 'background'):
         if not isinstance(result[key], str): raise ValueError('영상 설정 형식이 잘못되었습니다.')
+    # Projects saved before stage 3 have no 'encoder' key: they read as 'auto'.
+    if result['encoder'] not in ENCODERS:
+        raise ValueError('인코더 설정이 올바르지 않습니다.')
     return result
 
 
@@ -76,6 +91,59 @@ def find_ffmpeg():
     if not found:
         raise FileNotFoundError('FFmpeg를 찾을 수 없습니다. PATH에 등록하거나 앱의 ffmpeg/bin 폴더에 ffmpeg.exe를 넣어주세요.')
     return found
+
+
+_NVENC_CACHE = {}
+
+
+def has_nvenc(ffmpeg_path=None):
+    """True when this FFmpeg build offers the h264_nvenc encoder.
+
+    Only the build is inspected (`ffmpeg -encoders`), because asking whether a
+    GPU can actually initialise costs a real encode. A build can list NVENC
+    while the driver or GPU is missing, which is exactly why `auto` mode also
+    falls back to CPU when the encoder fails to open.
+    """
+    path = str(ffmpeg_path) if ffmpeg_path else None
+    if path is None:
+        try:
+            path = find_ffmpeg()
+        except (FileNotFoundError, OSError):
+            return False
+    if path in _NVENC_CACHE:
+        return _NVENC_CACHE[path]
+    supported = False
+    try:
+        result = subprocess.run([path, '-hide_banner', '-loglevel', 'error', '-encoders'],
+                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.DEVNULL, timeout=20, creationflags=_no_window())
+        output = (result.stdout or b'').decode('utf8', 'replace')
+        # Encoder lines look like ` V....D h264_nvenc  NVIDIA NVENC H.264 encoder`.
+        supported = bool(re.search(r'^\s*V\S*\s+' + re.escape(NVENC_CODEC) + r'\b', output,
+                                   re.MULTILINE))
+    except Exception:
+        supported = False
+    _NVENC_CACHE[path] = supported
+    return supported
+
+
+def encoder_args(encoder):
+    """FFmpeg video options for one concrete encoder ('cpu' or 'nvenc')."""
+    if encoder == 'nvenc':
+        # Constant-quality VBR: the GPU keeps the same 20-ish CRF feel as CPU.
+        return ['-c:v', NVENC_CODEC, '-preset', 'p5', '-tune', 'hq', '-rc', 'vbr',
+                '-cq', '20', '-b:v', '0', '-pix_fmt', 'yuv420p']
+    return ['-c:v', CPU_CODEC, '-preset', 'veryfast', '-crf', '20', '-pix_fmt', 'yuv420p']
+
+
+def encoder_plan(encoder, ffmpeg_path=None):
+    """Concrete encoders to try, in order, for a saved `encoder` setting."""
+    encoder = encoder if encoder in ENCODERS else 'auto'
+    if encoder == 'nvenc':
+        return ['nvenc']
+    if encoder == 'cpu':
+        return ['cpu']
+    return ['nvenc', 'cpu'] if has_nvenc(ffmpeg_path) else ['cpu']
 
 
 def decode_mono_pcm(audio, rate=SPECTRUM_RATE, cancel=None):
@@ -306,125 +374,6 @@ def background_image(path):
     return image
 
 
-def draw_fitted(painter, rect, text, family, size, color, bold=False, alignment=Qt.AlignCenter):
-    if not text: return
-    flags = alignment | Qt.TextWordWrap
-    minimum = max(14, int(size*.45))
-    for pixels in range(int(size), minimum-1, -1):
-        font = QFont(family); font.setPixelSize(pixels); font.setBold(bold)
-        metrics = QFontMetricsF(font)
-        bounds = metrics.boundingRect(rect, flags, text)
-        if bounds.height() <= rect.height() and bounds.width() <= rect.width()+1:
-            painter.setFont(font); painter.setPen(QColor(color)); painter.drawText(rect, flags, text)
-            return
-    raise ValueError('한 화면에 가사가 너무 깁니다. 줄을 나누거나 글자 크기를 줄여주세요.')
-
-
-def _wrap_text(metrics, text, width):
-    """Wrap at spaces, splitting a single over-long word by character."""
-    def split_long(token):
-        pieces, current = [], ''
-        for character in token:
-            if current and metrics.horizontalAdvance(current + character) > width:
-                pieces.append(current); current = character
-            else:
-                current += character
-        if current: pieces.append(current)
-        return pieces
-    lines, current = [], ''
-    for word in text.split(' '):
-        candidate = f'{current} {word}' if current else word
-        if metrics.horizontalAdvance(candidate) <= width:
-            current = candidate
-            continue
-        if current:
-            lines.append(current); current = ''
-        if metrics.horizontalAdvance(word) > width:
-            pieces = split_long(word)
-            lines.extend(pieces[:-1]); current = pieces[-1]
-        else:
-            current = word
-    if current: lines.append(current)
-    return lines or ['']
-
-
-def fit_lyric(family, text, rect, size, bold=True, max_lines=2):
-    """Largest pixel size up to `size` where text wraps into max_lines inside rect."""
-    minimum = max(14, int(size*.45))
-    for pixels in range(int(size), minimum-1, -1):
-        font = QFont(family); font.setPixelSize(pixels); font.setBold(bold)
-        metrics = QFontMetricsF(font)
-        lines = _wrap_text(metrics, text, rect.width())
-        if len(lines) <= max_lines and all(metrics.horizontalAdvance(line) <= rect.width()+1 for line in lines) \
-                and metrics.height()*len(lines) <= rect.height()+1:
-            return font, metrics, lines
-    return None
-
-
-def draw_karaoke(p, rect, text, family, size, fill, base, fraction, bold=True, max_lines=2):
-    """Dim queue first, then the sung part revealed left to right through a clip."""
-    fitted = fit_lyric(family, text.replace('\n', ' '), rect, size, bold, max_lines)
-    if fitted is None:
-        raise ValueError('한 화면에 가사가 너무 깁니다. 줄을 나누거나 글자 크기를 줄여주세요.')
-    font, metrics, lines = fitted
-    p.setFont(font)
-    step = metrics.height()
-    top = rect.center().y() - step*len(lines)/2
-    remaining = max(0.0, min(1.0, float(fraction)))*sum(len(line) for line in lines)
-    for index, line in enumerate(lines):
-        width = metrics.horizontalAdvance(line)
-        left = rect.center().x() - width/2
-        baseline = top + metrics.ascent() + index*step
-        p.setPen(base); p.drawText(QPointF(left, baseline), line)
-        if remaining > 0:
-            count = min(len(line), remaining)
-            whole = int(count)
-            reach = metrics.horizontalAdvance(line[:whole])
-            if whole < len(line) and count > whole:
-                reach += (count - whole)*metrics.horizontalAdvance(line[whole])
-            p.save()
-            p.setClipRect(QRectF(left - 2, baseline - metrics.ascent() - 2, reach + 2, step + 4))
-            p.setPen(fill); p.drawText(QPointF(left, baseline), line)
-            p.restore()
-            remaining -= len(line)
-    return step
-
-
-def karaoke_fraction(words, time):
-    """How much of a line is sung at `time`, weighted by word length.
-
-    Word timestamps let the fill pause on a held note and sit still between
-    words instead of sweeping at a constant speed. Returns None when the row
-    has no usable word timings, so callers fall back to line progress.
-    """
-    if not words or time is None:
-        return None
-    spans = []
-    for item in words:
-        if not isinstance(item, dict): continue
-        label, start, end = item.get('word'), item.get('start'), item.get('end')
-        if not isinstance(label, str) or start is None or end is None: continue
-        try: start, end = float(start), float(end)
-        except (TypeError, ValueError): continue
-        if not math.isfinite(start) or not math.isfinite(end) or end < start: continue
-        spans.append((start, end, max(1, len(label))))
-    if not spans:
-        return None
-    spans.sort()
-    total = sum(weight for _, _, weight in spans)
-    done = 0.0
-    for start, end, weight in spans:
-        if time >= end: done += weight
-        elif time > start: done += weight*(time-start)/max(1e-6, end-start)
-    return max(0.0, min(1.0, done/total))
-
-
-def frame_fill(progress, words=None, time=None):
-    """Fill 0..1 for a frame: word-based when possible, else line progress."""
-    value = karaoke_fraction(words, time)
-    return max(0.0, min(1.0, float(progress if value is None else value)))
-
-
 def phase_count(count):
     """Render steps for one cue: about 20 per second (frames / 30 * 20), 12..60."""
     return min(60, max(12, round(count*2/3)))
@@ -435,252 +384,27 @@ def phase_budget(cues):
     return max(12, min(60, 1500 // max(1, cues)))
 
 
-def transition_alpha(local, remaining, length):
-    """Smooth alpha 0..1 for a lyric line at its edges (fade / lyric card)."""
-    if length <= .45:
-        return 1.0
-    fade_in = min(FADE_IN_SECONDS, length*.35)
-    fade_out = min(FADE_OUT_SECONDS, length*.30)
-    alpha = 1.0
-    if local < fade_in:
-        alpha = min(alpha, max(0.0, local/fade_in))
-    if remaining < fade_out:
-        alpha = min(alpha, max(0.0, remaining/fade_out))
-    alpha = max(0.0, min(1.0, alpha))
-    return alpha*alpha*(3-2*alpha)
-
-
-def bar_values(spectrum, time, count=35):
-    if spectrum is None or time is None:
-        return None
-    try:
-        values = spectrum.bars(time, count)
-    except Exception:
-        return None
-    if not values or max(values) <= .01:
-        return None
-    return values
-
-
-def draw_bars(p, rect, colour, values=None, progress=0.0, count=35, gap=.34, mirror=False, alpha=255):
-    """Bars growing up from the bottom of rect.
-
-    With real band energy they follow the music; without it the same decorative
-    curve as before is drawn, so a song never renders an empty bar strip.
-    """
-    if rect.width() <= 0 or rect.height() <= 0 or count < 1:
-        return
-    if values is None:
-        values = [(0.2 + 0.8*abs(math.sin(i*.78+progress*4))*abs(math.cos(i*.23))) for i in range(count)]
-    base = QColor(colour)
-    step = rect.width()/count
-    width = max(1.0, step*(1-gap))
-    radius = max(1.0, min(width/2, rect.height()*.07))
-    p.setPen(Qt.NoPen)
-    for index in range(count):
-        value = max(0.0, min(1.0, float(values[index] if index < len(values) else 0.0)))
-        height = max(rect.height()*.10, value*rect.height())
-        x = rect.x() + index*step + (step-width)/2
-        shade = QColor(base)
-        shade.setAlpha(max(0, min(255, int(alpha*(.55+.45*value)))))
-        p.setBrush(shade)
-        p.drawRoundedRect(QRectF(x, rect.bottom()-height, width, height), radius, radius)
-        if mirror:
-            ghost = QColor(base)
-            ghost.setAlpha(max(0, min(255, int(alpha*.26*value))))
-            p.setBrush(ghost)
-            p.drawRoundedRect(QRectF(x, rect.bottom()+max(1., rect.height()*.05), width, height*.45), radius, radius)
-
-
-def _lyrics_card(p, w, h, options, picture, accent, text, progress, adjacent, words=None, time=None,
-                 spectrum=None, transition=1.0):
-    # Reuse image for blurred background. QImage scaling is fast and offline.
-    if picture is not None:
-        small = picture.scaled(max(20,w//28),max(20,h//28),Qt.KeepAspectRatioByExpanding,Qt.SmoothTransformation)
-        blur = small.scaled(w,h,Qt.IgnoreAspectRatio,Qt.SmoothTransformation)
-        p.drawImage(0,0,blur)
-    p.fillRect(QRectF(0,0,w,h),QColor(0,0,0,175))
-    sc=min(w,h)/720
-    # Album art on the left, lyric column on the right. Portrait stacks them.
-    if w >= h:
-        diameter = min(h*.46, w*.30)
-        art = QRectF(w*.215-diameter/2, h*.5375-diameter/2, diameter, diameter)
-        panel = QRectF(w*.45, h*.245, w*.50, h*.585)
-        title_box, artist_box = QRectF(panel.left(),h*.05,panel.width(),h*.10), QRectF(panel.left(),h*.148,panel.width(),h*.055)
-    else:
-        diameter = min(w*.60, h*.235)
-        art = QRectF(w*.5-diameter/2, h*.345-diameter/2, diameter, diameter)
-        panel = QRectF(w*.06, h*.50, w*.88, h*.39)
-        title_box, artist_box = QRectF(w*.08,h*.045,w*.84,h*.065), QRectF(w*.12,h*.115,w*.76,h*.045)
-    draw_fitted(p,title_box,options['title'],options['font'],45*sc,'#ffffff',True)
-    if options['artist']:
-        draw_fitted(p,artist_box,options['artist'],options['font'],20*sc,'#e2dce7')
-    path=QPainterPath();path.addEllipse(art)
-    p.save();p.setClipPath(path)
-    if picture is not None:
-        cover=picture.scaled(int(diameter),int(diameter),Qt.KeepAspectRatioByExpanding,Qt.SmoothTransformation)
-        p.drawImage(int(art.center().x()-cover.width()/2),int(art.center().y()-cover.height()/2),cover)
-    else:
-        # No artwork yet: a vinyl record reads as "music" without claiming a photo.
-        p.fillRect(art,QColor(8,10,16))
-        p.setBrush(Qt.NoBrush); p.setPen(QPen(QColor(255,255,255,34),max(1.,1.2*sc)))
-        for fraction in (.94,.80,.66,.52):
-            p.drawEllipse(art.center(),diameter*fraction/2,diameter*fraction/2)
-        p.setPen(Qt.NoPen); p.setBrush(QColor(accent)); p.drawEllipse(art.center(),diameter*.17,diameter*.17)
-        p.setBrush(QColor(9,11,17)); p.drawEllipse(art.center(),diameter*.025,diameter*.025)
-    p.restore()
-    p.setPen(QPen(QColor(255,255,255,120),max(1.,2*sc)));p.setBrush(Qt.NoBrush);p.drawEllipse(art)
-    p.setPen(Qt.NoPen); p.setBrush(QColor(5,7,12,150)); p.drawRoundedRect(panel,18*sc,18*sc)
-    p.setBrush(Qt.NoBrush); p.setPen(QPen(QColor(255,255,255,26),max(1.,1.5*sc))); p.drawRoundedRect(panel,18*sc,18*sc)
-    previous,nxt=adjacent or ('','')
-    if not text: previous,nxt='', ''
-    if '\n' in text and not nxt:
-        parts=text.split('\n',1);text,nxt=parts[0],parts[1]
-    fill=frame_fill(progress,words,time)
-    # One opacity group for the lyric block: a line fades in and out as a whole.
-    p.save()
-    try:
-        p.setOpacity(max(0.0, min(1.0, float(transition))))
-        shares=((0.0,.28),(.28,.44),(.72,.28))
-        def row_rect(index):
-            top,share=shares[index]
-            return QRectF(panel.x(),panel.y()+panel.height()*top,panel.width(),panel.height()*share)
-        band=QRectF(panel.left()+panel.width()*.02,row_rect(1).top(),panel.width()*.96,row_rect(1).height())
-        highlight=QColor(accent);highlight.setAlpha(46)
-        p.setPen(Qt.NoPen);p.setBrush(highlight);p.drawRoundedRect(band,12*sc,12*sc)
-        channel=QRectF(band.left()+band.width()*.02,band.bottom()-max(6.,9*sc),band.width()*.96,max(3.,4*sc))
-        track=QColor(accent);track.setAlpha(70)
-        p.fillRect(channel,track)
-        if fill > 0:
-            p.fillRect(QRectF(channel.x(),channel.y(),channel.width()*fill,channel.height()),QColor(accent))
-            p.fillRect(QRectF(channel.x()+channel.width()*fill-max(1.,2*sc),channel.y()-max(1.,2*sc),
-                              max(2.,3*sc),channel.height()+max(2.,4*sc)),QColor('#ffffff'))
-        for i,line in enumerate((previous,nxt)):
-            if line:
-                area=row_rect(0 if i==0 else 2)
-                region=QRectF(area.x()+area.width()*.04,area.y(),area.width()*.92,area.height())
-                size=options['font_size']*sc*LYRIC_ADJACENT_RATIO
-                # A neighbour is a preview: shorten it rather than fail the whole frame.
-                for limit in (len(line),90,60,40):
-                    try:
-                        draw_fitted(p,region,line if limit==len(line) else line[:limit].rstrip()+'…',options['font'],size,LYRIC_ADJACENT,False)
-                        break
-                    except ValueError:
-                        continue
-        if text:
-            region=QRectF(band.x()+band.width()*.02,band.top()+band.height()*.06,band.width()*.96,band.height()*.76)
-            draw_karaoke(p,region,text,options['font'],options['font_size']*sc,QColor(LYRIC_CURRENT),
-                         QColor(255,255,255,LYRIC_BASE_ALPHA),fill,True,2)
-    finally:
-        p.restore()
-    # Real band energy under the lyric column (landscape) or above it (portrait).
-    values = bar_values(spectrum, time, 28)
-    if values:
-        if w >= h:
-            strip = QRectF(panel.x(), panel.bottom()+h*.012, panel.width(), h*.042)
-        else:
-            strip = QRectF(panel.x(), panel.top()-h*.034, panel.width(), h*.024)
-        draw_bars(p, strip, accent, values, 0.0, 28, .45, False, 175)
-
-
 def render_frame(text, options, picture=None, progress=0.0, adjacent=None, words=None, time=None,
                  spectrum=None, transition=1.0):
+    """Draw one frame with the renderer registered for the template's layout.
+
+    The signature and behaviour are the stage 1/2 contract: all 20 templates
+    draw exactly as before. The drawing itself lives in `renderers.py`, so a
+    new look is added by registering one renderer for a new `layout` key in the
+    template catalog, with no change to this function.
+    """
     options = settings(options)
     w, h = SIZES[options['size']]
-    scale = min(w, h)/720
     image = QImage(w, h, QImage.Format_RGB32)
     image.fill(QColor('#101723'))
     p = QPainter(image); p.setRenderHint(QPainter.Antialiasing)
     try:
         design = CATALOG[options['template']]
-        if design['layout'] == 'lyricscard':
-            _lyrics_card(p,w,h,options,picture,design['accent'],text,progress,adjacent,words,time,
-                         spectrum,transition)
-            return image
-        light = design['palette'] == 'light'
-        image_color, ink, accent = design['background'], design['ink'], design['accent']
-        p.fillRect(QRectF(0, 0, w, h), QColor(image_color))
-        gradient = QLinearGradient(0, 0, w, h)
-        gradient.setColorAt(0, QColor(design['gradient']))
-        gradient.setColorAt(1, QColor(image_color))
-        p.fillRect(QRectF(0, 0, w, h), gradient)
-        if picture is not None:
-            scaled = picture.scaled(w, h, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation)
-            p.drawImage(int((w-scaled.width())/2), int((h-scaled.height())/2), scaled)
-            p.fillRect(QRectF(0,0,w,h), QColor(245,240,231,210) if light else QColor(5,10,18,180))
-        margin = w*.09
-        title_box = QRectF(margin,h*.12,w-2*margin,h*.10)
-        artist_box = QRectF(margin,h*.23,w-2*margin,h*.06)
-        box = QRectF(margin,h*.36,w-2*margin,h*.37)
-        align = Qt.AlignCenter
-        layout = design['layout']
-        if layout == 'center':
-            p.fillRect(QRectF(margin,h*.09,46*scale,4*scale), QColor(accent))
-        elif layout == 'frame':
-            p.setPen(QPen(QColor(accent), 2*scale)); p.setBrush(Qt.NoBrush)
-            p.drawRect(QRectF(w*.05,h*.055,w*.9,h*.89))
-            p.fillRect(QRectF(w*.42,h*.33,w*.16,3*scale),QColor(accent))
-        elif layout == 'left':
-            align = Qt.AlignLeft | Qt.AlignVCenter
-            p.fillRect(QRectF(margin,h*.35,4*scale,h*.39),QColor(accent))
-            box = QRectF(margin+24*scale,h*.36,w-2*margin-24*scale,h*.37)
-        elif layout == 'bottom':
-            band = QColor(255,255,255,150) if light else QColor(0,0,0,145)
-            p.fillRect(QRectF(0,h*.62,w,h*.32), band)
-            box = QRectF(margin,h*.65,w-2*margin,h*.25)
-        elif layout == 'poster':
-            title_box = QRectF(margin,h*.13,w-2*margin,h*.20)
-            artist_box = QRectF(margin,h*.35,w-2*margin,h*.06)
-            box = QRectF(margin,h*.53,w-2*margin,h*.32)
-            p.fillRect(QRectF(w*.32,h*.46,w*.36,3*scale),QColor(accent))
-        elif layout == 'split':
-            if w > h:
-                art = QRectF(w*.07,h*.20,w*.34,h*.60)
-                title_box = QRectF(w*.47,h*.16,w*.46,h*.13)
-                artist_box = QRectF(w*.47,h*.30,w*.46,h*.07)
-                box = QRectF(w*.47,h*.43,w*.46,h*.36)
-            else:
-                art = QRectF(w*.24,h*.08,w*.52,h*.29)
-                title_box = QRectF(margin,h*.40,w-2*margin,h*.09)
-                artist_box = QRectF(margin,h*.50,w-2*margin,h*.05)
-                box = QRectF(margin,h*.60,w-2*margin,h*.26)
-            p.fillRect(art,QColor(design['gradient']))
-            if picture is not None:
-                p.save(); p.setClipRect(art)
-                cover = picture.scaled(int(art.width()),int(art.height()),Qt.KeepAspectRatioByExpanding,Qt.SmoothTransformation)
-                p.drawImage(int(art.center().x()-cover.width()/2),int(art.center().y()-cover.height()/2),cover); p.restore()
-            else:
-                p.setPen(QPen(QColor(accent),2*scale)); p.setBrush(Qt.NoBrush)
-                for fraction in (.80,.62,.44,.15):
-                    radius = min(art.width(),art.height())*fraction/2
-                    p.drawEllipse(art.center(),radius,radius)
-        if design['palette'] == 'cinematic':
-            p.fillRect(QRectF(0,0,w,h*.035),QColor('#050608'))
-            p.fillRect(QRectF(0,h*.965,w,h*.035),QColor('#050608'))
-        draw_fitted(p,title_box,options['title'],options['font'],(48 if layout=='poster' else 30)*scale,ink,True,align)
-        draw_fitted(p,artist_box,options['artist'],options['font'],20*scale,accent,False,align)
-        mode = design['style']
-        p.save()
-        try:
-            p.setOpacity(max(0.0, min(1.0, float(transition))))
-            if mode == 'motion':
-                # Large typography without assuming word-level alignment.
-                draw_fitted(p,box,text,options['font'],min(100, int(options['font_size']*1.5))*scale,ink,True,align)
-            else:
-                draw_fitted(p,box,text,options['font'],options['font_size']*scale,ink,True,align)
-        finally:
-            p.restore()
-        if mode == 'karaoke' and text:
-            # Frame accurate line progress; no inaccurate word/phoneme claims.
-            bar = QRectF(margin, h*.88, w-2*margin, max(5, 9*scale))
-            p.fillRect(bar,QColor(ink))
-            p.fillRect(QRectF(bar.x(),bar.y(),bar.width()*max(0,min(1,progress)),bar.height()),QColor(accent))
-        if mode == 'visualizer':
-            # Real band energy when the audio was analysed; decorative otherwise.
-            bars = QRectF(margin, h*.785, w-2*margin, h*.055)
-            draw_bars(p, bars, accent, bar_values(spectrum, time, 35), progress, 35, .34, True)
-        if layout not in ('frame','split'):
-            p.fillRect(QRectF(margin,h*.92,w-2*margin,max(1,scale)),QColor(accent))
+        context = RenderContext(painter=p, width=w, height=h, options=options, design=design,
+                                picture=picture, text='' if text is None else text,
+                                progress=progress, adjacent=adjacent or ('', ''),
+                                words=words, time=time, spectrum=spectrum, transition=transition)
+        renderer_for(design['layout'])(context)
     finally: p.end()
     return image
 
@@ -718,12 +442,91 @@ def _segment_plan(segments, cues, design):
     return plan
 
 
+def _encode_attempt(ffmpeg, folder, encoder, width, height, fps, audio, duration, total, plan,
+                    options, picture, spectrum, fades, cancel, report):
+    """Render every frame into one FFmpeg process.
+
+    Returns None on success, or FFmpeg's error text so the caller can decide
+    whether another encoder is worth trying. Nothing is placed at the
+    destination here: the finished file stays in the staging folder.
+    """
+    output = folder/'video.mp4'
+    errors_path = folder/'errors.txt'
+    command = [ffmpeg, '-hide_banner', '-loglevel', 'error', '-nostdin', '-y',
+               '-f', 'rawvideo', '-pix_fmt', 'bgra', '-s', f'{width}x{height}', '-r', str(fps),
+               '-i', 'pipe:0', '-i', str(audio),
+               '-map', '0:v:0', '-map', '1:a:0', '-map_metadata', '-1',
+               *encoder_args(encoder),
+               '-c:a', 'aac', '-b:a', '192k', '-t', f'{duration:.6f}',
+               '-movflags', '+faststart', '-progress', 'progress.txt', str(output)]
+    with errors_path.open('wb') as errors:
+        proc = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                                stderr=errors, cwd=folder, creationflags=_no_window())
+        broken = False
+        index = 0
+        try:
+            for frame_index in range(total):
+                if cancel.is_set(): raise Cancelled()
+                while index+1 < len(plan) and frame_index >= plan[index]['end']:
+                    index += 1
+                item = plan[index]
+                start, end = item['start'], item['end']
+                moment = (frame_index+.5)/fps
+                alpha = 1.0
+                if fades and item['text']:
+                    alpha = transition_alpha(moment-start/fps, end/fps-moment, (end-start)/fps)
+                portion = (frame_index-start+.5)/max(1, end-start)
+                words = item['row'].get('words') if item['row'] else None
+                image = render_frame(item['text'], options, picture, portion,
+                                     item['adjacent'], words, moment, spectrum, alpha)
+                try:
+                    proc.stdin.write(frame_bytes(image))
+                except (BrokenPipeError, OSError, ValueError):
+                    broken = True
+                    break
+                if proc.poll() is not None:
+                    broken = True
+                    break
+                if frame_index % 10 == 0:
+                    report(2+int(frame_index/total*96),
+                           f'프레임 렌더링 중 · {ENCODER_SHORT.get(encoder, encoder)}')
+            if not proc.stdin.closed:
+                try: proc.stdin.close()
+                except (BrokenPipeError, OSError, ValueError): broken = True
+            if broken:
+                proc.wait()
+            else:
+                while proc.poll() is None:
+                    if cancel.is_set(): raise Cancelled()
+                    try:
+                        if proc.wait(timeout=.15) is not None: break
+                    except subprocess.TimeoutExpired:
+                        continue
+            if cancel.is_set(): raise Cancelled()
+        finally:
+            if proc.poll() is None:
+                proc.kill(); proc.wait()
+            if not proc.stdin.closed:
+                try: proc.stdin.close()
+                except (BrokenPipeError, OSError, ValueError): pass
+    if proc.returncode or not output.is_file():
+        detail = errors_path.read_text(encoding='utf8', errors='replace')[-3000:]
+        # A half-written attempt must not be mistaken for the next one's output.
+        try: output.unlink()
+        except OSError: pass
+        return detail or f'FFmpeg 종료 코드 {proc.returncode}'
+    return None
+
+
 def export_video(audio, rows, duration, options, destination, cancel=None, progress=None, spectrum=None):
     """Render all frames at 30fps and stream raw BGRA straight into FFmpeg.
 
     No thousands of intermediate PNGs on disk: one frame is rendered, written to
     the encoder's stdin and dropped. Progress reporting, immediate cancellation,
     atomic `os.replace` and the preserved `errors.txt` contract are unchanged.
+    With `encoder='auto'` an NVENC attempt that cannot open (no GPU or driver)
+    is retried on the CPU, so a saved project never fails just because it was
+    made on a different machine.
     """
     cancel = cancel or threading.Event()
     progress = progress or (lambda value, message: None)
@@ -737,6 +540,10 @@ def export_video(audio, rows, duration, options, destination, cancel=None, progr
     if options['background'] and Path(options['background']).resolve() == target:
         raise ValueError('배경 이미지와 출력 경로가 같습니다.')
     ffmpeg = find_ffmpeg()
+    if options['encoder'] == 'nvenc' and not has_nvenc(ffmpeg):
+        raise ValueError('NVENC 인코더를 사용할 수 없습니다. 이 FFmpeg 빌드에 h264_nvenc가 없거나 '
+                         'NVIDIA 드라이버/GPU를 찾지 못했습니다. 인코더를 "자동" 또는 "CPU"로 바꿔 주세요.')
+    encoders = encoder_plan(options['encoder'], ffmpeg)
     picture = background_image(options['background'])
     design = CATALOG[options['template']]
     fades = design['style'] == 'fade' or design['layout'] == 'lyricscard'
@@ -744,81 +551,45 @@ def export_video(audio, rows, duration, options, destination, cancel=None, progr
     total = max(1, int(round(duration*fps)))
     plan = _segment_plan(segments, cues, design)
     if cancel.is_set(): raise Cancelled()
+    # Progress never goes backwards, even when a GPU attempt is retried on the CPU.
+    reported = [-1]
+
+    def report(value, message):
+        value = max(reported[0], min(100, int(value)))
+        reported[0] = value
+        progress(value, message)
+
     if spectrum is None:
         try:
             spectrum = analyze_spectrum(audio, duration, fps=fps, cancel=cancel,
-                progress=lambda value, message: progress(min(2, int(value*2/100)), message))
+                progress=lambda value, message: report(min(2, int(value*2/100)), message))
         except Cancelled:
             raise
         except Exception:
             # Bars fall back to their decorative curve; never lose the video for it.
             spectrum = None
     if cancel.is_set(): raise Cancelled()
-    flags = _no_window()
+    names = ENCODER_SHORT
     # Staging beside the destination permits atomic replacement on the same volume.
     with tempfile.TemporaryDirectory(prefix='lyrics-video-', dir=target.parent) as tmp:
         folder = Path(tmp)
-        output = folder/'video.mp4'
-        errors_path = folder/'errors.txt'
-        command = [ffmpeg, '-hide_banner', '-loglevel', 'error', '-nostdin', '-y',
-                   '-f', 'rawvideo', '-pix_fmt', 'bgra', '-s', f'{width}x{height}', '-r', str(fps),
-                   '-i', 'pipe:0', '-i', str(audio),
-                   '-map', '0:v:0', '-map', '1:a:0', '-map_metadata', '-1',
-                   '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20', '-pix_fmt', 'yuv420p',
-                   '-c:a', 'aac', '-b:a', '192k', '-t', f'{duration:.6f}',
-                   '-movflags', '+faststart', '-progress', 'progress.txt', str(output)]
-        with errors_path.open('wb') as errors:
-            proc = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
-                                    stderr=errors, cwd=folder, creationflags=flags)
-            broken = False
-            index = 0
-            try:
-                for frame_index in range(total):
-                    if cancel.is_set(): raise Cancelled()
-                    while index+1 < len(plan) and frame_index >= plan[index]['end']:
-                        index += 1
-                    item = plan[index]
-                    start, end = item['start'], item['end']
-                    moment = (frame_index+.5)/fps
-                    alpha = 1.0
-                    if fades and item['text']:
-                        alpha = transition_alpha(moment-start/fps, end/fps-moment, (end-start)/fps)
-                    portion = (frame_index-start+.5)/max(1, end-start)
-                    words = item['row'].get('words') if item['row'] else None
-                    image = render_frame(item['text'], options, picture, portion,
-                                         item['adjacent'], words, moment, spectrum, alpha)
-                    try:
-                        proc.stdin.write(frame_bytes(image))
-                    except (BrokenPipeError, OSError, ValueError):
-                        broken = True
-                        break
-                    if proc.poll() is not None:
-                        broken = True
-                        break
-                    if frame_index % 10 == 0:
-                        progress(2+int(frame_index/total*96), '프레임 렌더링 중')
-                if not proc.stdin.closed:
-                    try: proc.stdin.close()
-                    except (BrokenPipeError, OSError, ValueError): broken = True
-                if broken:
-                    proc.wait()
-                else:
-                    while proc.poll() is None:
-                        if cancel.is_set(): raise Cancelled()
-                        try:
-                            if proc.wait(timeout=.15) is not None: break
-                        except subprocess.TimeoutExpired:
-                            continue
-                if cancel.is_set(): raise Cancelled()
-            finally:
-                if proc.poll() is None:
-                    proc.kill(); proc.wait()
-                if not proc.stdin.closed:
-                    try: proc.stdin.close()
-                    except (BrokenPipeError, OSError, ValueError): pass
-        if proc.returncode or not output.is_file():
-            detail = errors_path.read_text(encoding='utf8', errors='replace')[-3000:]
-            raise RuntimeError('영상 내보내기 실패:\n' + (detail or f'FFmpeg 종료 코드 {proc.returncode}'))
-        os.replace(output, target)
-        progress(100, '영상 저장 완료')
+        last_error, saved = '', False
+        for position, encoder in enumerate(encoders):
+            if cancel.is_set(): raise Cancelled()
+            if position:
+                report(2, f'{names.get(encoders[0], encoders[0])}를 시작하지 못해 '
+                          f'{names.get(encoder, encoder)} 인코딩으로 전환합니다')
+            last_error = _encode_attempt(ffmpeg, folder, encoder, width, height, fps, audio, duration,
+                                         total, plan, options, picture, spectrum, fades, cancel, report)
+            if last_error is None:
+                saved = True
+                break
+        if not saved:
+            hint = ''
+            if 'nvenc' in encoders:
+                hint = ('\nNVENC를 초기화하지 못했습니다. NVIDIA 드라이버와 GPU를 확인하거나 '
+                        '인코더를 "자동" 또는 "CPU"로 바꿔 주세요.')
+            raise RuntimeError('영상 내보내기 실패:\n' + (last_error or '알 수 없는 FFmpeg 오류') + hint)
+        os.replace(folder/'video.mp4', target)
+        report(100, '영상 저장 완료')
     return str(target)

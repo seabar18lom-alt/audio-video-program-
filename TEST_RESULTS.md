@@ -134,3 +134,72 @@ QT_QPA_PLATFORM=offscreen python -m unittest discover -s tests -v
 - 실제 상용 곡을 FHD로 끝까지 내보내는 시간·용량(합성 음원으로 측정).
 - Linux/Windows 이외 플랫폼, 하드웨어 가속 인코더(NVENC는 여전히 미포함).
 - 파형 분석은 8kHz · 64ms 창 · 10밴드 근사라 스펙트럼 분석기의 정밀 측정값이 아니라 시각 반응용입니다.
+
+
+# v0.8 3단계 검증 기록
+
+검증일: 2026-12-12. Linux 컨테이너 / Python 3.12 / PySide6 6.12.1(offscreen) / FFmpeg·ffprobe.
+GPU 없음(FFmpeg는 `h264_nvenc`를 목록에 포함하지만 `Cannot load libcuda.so.1`로 실패).
+
+## 실행 결과
+
+명령:
+
+```
+LD_LIBRARY_PATH=/workspace/.debs/root/usr/lib/x86_64-linux-gnu:/workspace/.debs/root/lib/x86_64-linux-gnu:/workspace/.debs/root/usr/lib/x86_64-linux-gnu/pulseaudio \
+QT_QPA_PLATFORM=offscreen /workspace/.venv-test/bin/python -m unittest discover -s tests -v
+```
+
+- 결과: **107개 중 106개 통과, 실패 1개, 스킵 0개**.
+  - 실패 1개는 1·2단계와 같은 `test_v02.Editor.test_waveform_decode_and_seek`입니다.
+    이 컨테이너에는 QMediaPlayer 백엔드가 없어 재생 위치가 0으로 남습니다(`Failed to initialize QMediaPlayer "Not available"`).
+    코드 문제가 아니며 Windows에서는 통과하던 테스트입니다. 2단계 커밋(`c55fe1d`)에서도 같은 1건만 실패했습니다(78개 중 77 통과).
+- PySide6 없이 `python3 -m unittest discover -s tests`: 88개 중 26개 통과, 61개 스킵, 오류 1개.
+  - 오류는 `test_stage2` 모듈 import 오류로, 2단계 커밋에서도 동일하게 발생합니다(`from lyricsync import video`가 PySide6를 요구).
+  - 이번에 추가한 `test_stage3`는 PySide6가 없으면 모듈이 정상 import되고 29개가 모두 스킵됩니다.
+- `python3 -m py_compile main.py diagnose.py lyricsync/*.py tests/*.py` 통과.
+
+## 이번에 추가한 검사 (`tests/test_stage3.py`, 29개)
+
+- **인코더 설정**: 기본값 `auto`, `auto`·`cpu`·`nvenc` 허용과 라벨 존재, 잘못된 값(`gpu`, `None`, `True` 등) 거부,
+  `encoder` 키가 없는 2단계 프로젝트 dict가 `auto`로 읽히는지, 프로젝트 저장/불러오기 왕복 후에도 유지되는지.
+- **검출**: `ffmpeg -encoders` 형식 출력에서 `h264_nvenc`만 True(`hevc_nvenc`·`h264_nvenc_decoder`는 False),
+  FFmpeg 경로별 1회만 호출(캐시), 실행 실패·시간 초과·FFmpeg 없음에서 False, 실제 FFmpeg에서 bool 반환.
+- **인코딩 인자·계획**: CPU가 2단계와 같은 `libx264 / -crf 20 / yuv420p`인지, NVENC가 `-cq 20 -b:v 0`인지,
+  `auto`가 NVENC 유무에 따라 `['nvenc','cpu']` / `['cpu']`인지.
+- **모의 폴백**: NVENC 시도 실패 → CPU 시도로 저장, 시도 순서 `['nvenc','cpu']`, 진행률이 재시도 후에도 단조 증가하고 100으로 끝나는지,
+  "CPU 인코딩으로 전환" 메시지.
+- **실제 FFmpeg 폴백**: `h264_nvenc` 인자만 받으면 실패하는 스텁 FFmpeg로 `auto` 내보내기 → 결과 MP4가 h264 · 1280×720 · 30fps(ffprobe).
+  `nvenc` 강제 시 `RuntimeError`에 `영상 내보내기 실패` + `NVENC를 초기화하지 못했습니다` + FFmpeg 원문(`libcuda`)이 담기고 기존 파일 보존,
+  임시 `lyrics-video-*` 폴더 미잔류. `cpu` 선택 시 시도 1회.
+- **렌더러 레지스트리**: `render_frame` 시그니처·기본값 고정(9개 인자), 20개 템플릿의 모든 layout이 등록되어 있는지,
+  새 렌더러를 등록하면 즉시 그 layout으로 렌더링되는지(빨강 사각형 픽셀 + `RenderContext`의 text/progress/adjacent/time/spectrum/picture/
+  transition/scale/layout/accent 값 확인), 미등록 layout은 center로 폴백, 빈 이름·비함수 등록 거부, 데코레이터 형식,
+  특정 layout만 교체했을 때 다른 템플릿 픽셀은 그대로인지, 20개 템플릿 × 5개 크기 렌더링.
+- **다이얼로그**: 콤보 값 순서 `['auto','cpu','nvenc']`와 기본 `auto`, `nvenc` 선택 시 `read_options()`·`options_changed` 반영과 툴팁,
+  저장된 `cpu`/`nvenc` 복원, 2단계 설정(키 없음) 열기, NVENC 불가 시 **저장 파일 대화상자를 열기 전에** 경고를 보여 주는지.
+
+## 회귀 확인
+
+- **화면 동일성**: 2단계 커밋(`c55fe1d`)의 `video.py`와 새 `renderers.py` 경로로
+  20개 템플릿 × 5개 화면 크기 × 3가지 상태(가사 있음 · 간주 · 줄바꿈, 파형·페이드·배경사진 조합) = **300프레임을 렌더링해
+  픽셀 바이트를 비교한 결과 300개 모두 일치**했습니다. 렌더러 분리가 화면을 바꾸지 않았습니다.
+- 1·2단계 테스트 78개는 손대지 않고 그대로 통과합니다(환경 제약 1건 제외). 기존 테스트를 수정하지 않았습니다.
+- 기존 프로젝트(dict에 `encoder` 없음)를 열고 저장해도 실패하지 않습니다. `video.settings()`가 기본값으로 채웁니다.
+
+## 시간 측정 (이 컨테이너, GPU 없음)
+
+| 항목 | 값 |
+|---|---|
+| 10초 · 720p · `cpu` | 1.90초 |
+| 10초 · 720p · `auto`(NVENC 실패 후 CPU 전환) | 2.42초 (NVENC 재시도 비용 약 0.5초) |
+| 10초 · FHD · `cpu` | 5.23초 |
+| 3초 · 720p · `auto` | 0.74초 (결과 51KB) |
+
+## 미검증 범위
+
+- **RTX 3060 + NVIDIA 드라이버에서 실제 NVENC 인코딩**. 이 컨테이너에는 GPU가 없어 `nvenc`가 열리지 않습니다.
+  따라서 폴백(실패 시 CPU)은 실제로 검증했지만, GPU 성공 경로의 속도·화질·VRAM 사용량은 Windows에서 확인해야 합니다.
+- NVENC의 `-preset p5 -tune hq` 조합과 `-cq 20`이 CPU CRF 20과 체감 화질이 비슷한지(청취·시각 비교 필요).
+- FHD·세로 FHD에서 GPU 인코딩 실패 시 재시도 시간(합성 음원·720p로만 측정).
+- Windows 실기에서의 인코더 콤보 레이아웃(이 컨테이너는 offscreen 렌더링으로 1180×850 화면을 확인했습니다).

@@ -140,6 +140,12 @@ class VideoDialog(QDialog):
         for key, label in video.TEMPLATES.items(): self.template.addItem(label, key)
         self.template.setCurrentIndex(self.template.findData(self.options['template']))
         self.size = QComboBox(); self.size.addItems(list(video.SIZES)); self.size.setCurrentText(self.options['size'])
+        # Encoder choice: saved with the project, so a project made on the RTX
+        # machine still opens on a laptop without one ('auto' falls back to CPU).
+        self.encoder = QComboBox(); self.encoder.setMinimumWidth(150)
+        for key in video.ENCODERS: self.encoder.addItem(video.ENCODER_LABELS[key], key)
+        self.encoder.setCurrentIndex(max(0, self.encoder.findData(self.options['encoder'])))
+        self.encoder.setToolTip('자동: NVENC가 준비돼 있으면 GPU로, 아니면 CPU로 인코딩합니다.')
         self.title = QLineEdit(self.options['title']); self.title.setMaxLength(150)
         self.artist = QLineEdit(self.options['artist']); self.artist.setMaxLength(150)
         self.font = QFontComboBox(); self.font.setCurrentFont(QFont(self.options['font']))
@@ -160,8 +166,9 @@ class VideoDialog(QDialog):
         typography = QWidget(); type_row = QHBoxLayout(typography); type_row.setContentsMargins(0,0,0,0)
         type_row.addWidget(self.font,1); type_row.addWidget(QLabel('크기')); type_row.addWidget(self.font_size); type_row.addStretch()
         form.addWidget(QLabel('글꼴'),1,0); form.addWidget(typography,1,1,1,3)
-        form.addWidget(QLabel('영상 비율'),2,0); form.addWidget(self.size,2,1,1,3)
+        form.addWidget(QLabel('영상 비율'),2,0); form.addWidget(self.size,2,1)
         self.size.setMaximumWidth(270)
+        form.addWidget(QLabel('인코더'),2,2); form.addWidget(self.encoder,2,3)
         form.addWidget(QLabel('배경 사진'),3,0); form.addWidget(bg,3,1,1,3)
         form.addWidget(QLabel('미리 볼 줄'),4,0); form.addWidget(self.cue,4,1,1,3)
         form.setColumnStretch(1,1); form.setColumnStretch(3,1)
@@ -200,6 +207,7 @@ class VideoDialog(QDialog):
         for widget in (self.size, self.cue): widget.currentIndexChanged.connect(self.schedule)
         for widget in (self.title, self.artist, self.background): widget.textChanged.connect(self.schedule)
         self.font.currentFontChanged.connect(self.schedule); self.font_size.valueChanged.connect(self.schedule)
+        self.encoder.currentIndexChanged.connect(self.encoder_changed)
         self.populate_gallery()
         QTimer.singleShot(0, self.update_preview)
 
@@ -466,7 +474,27 @@ class VideoDialog(QDialog):
     def read_options(self):
         return video.settings(dict(template=self.template.currentData(), size=self.size.currentText(),
             title=self.title.text(), artist=self.artist.text(), font=self.font.currentFont().family(),
-            font_size=self.font_size.value(), background=self.background.text()))
+            font_size=self.font_size.value(), background=self.background.text(),
+            encoder=self.encoder.currentData()))
+
+    def encoder_changed(self, *_):
+        """Explain the choice: NVENC needs both an FFmpeg build and a live GPU."""
+        key = self.encoder.currentData()
+        if key == 'nvenc':
+            try: available = video.has_nvenc()
+            except Exception: available = False
+            if available:
+                self.encoder.setToolTip('NVENC로 인코딩합니다. 이 FFmpeg에 h264_nvenc가 있지만, '
+                                        'GPU 초기화에 실패하면 오류를 알려줍니다.')
+            else:
+                self.encoder.setToolTip('이 FFmpeg에서 NVENC(h264_nvenc)를 찾지 못했습니다. '
+                                        '"자동"을 고르면 CPU로 인코딩합니다.')
+                self.status.setText('이 컴퓨터에서는 NVENC를 사용할 수 없습니다. 자동 또는 CPU를 권장합니다.')
+        elif key == 'cpu':
+            self.encoder.setToolTip('CPU(libx264)로 인코딩합니다. GPU가 없어도 항상 동작합니다.')
+        else:
+            self.encoder.setToolTip('자동: NVENC가 준비돼 있으면 GPU로, 아니면 CPU로 인코딩합니다.')
+        self.schedule()
 
     def schedule(self, *_):
         self.options = self.read_options(); self.options_changed.emit(self.options)
@@ -522,6 +550,9 @@ class VideoDialog(QDialog):
             options = self.read_options()
             video.timeline(self.rows, self.duration)
             video.find_ffmpeg()
+            if options['encoder'] == 'nvenc' and not video.has_nvenc(video.find_ffmpeg()):
+                raise ValueError('NVENC를 사용할 수 없습니다. 이 FFmpeg에 h264_nvenc가 없거나 NVIDIA 드라이버를 '
+                                 '찾지 못했습니다. 인코더를 "자동" 또는 "CPU"로 바꿔 주세요.')
             video.background_image(options['background'])
             if not Path(self.audio).is_file(): raise ValueError('음원 파일을 다시 연결하세요.')
         except Exception as exc:
