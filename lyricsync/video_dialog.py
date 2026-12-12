@@ -4,12 +4,12 @@ import threading
 import time
 from pathlib import Path
 from PySide6.QtCore import Qt, QThread, Signal, QTimer, QSize, QUrl
-from PySide6.QtGui import QPixmap, QFont, QIcon, QImage, QPainter, QColor
+from PySide6.QtGui import QPixmap, QFont, QIcon, QImage, QPainter, QColor, QLinearGradient
 from PySide6.QtMultimedia import QMediaPlayer, QAudioOutput
 from PySide6.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QFormLayout, QWidget,
     QLabel, QPushButton, QComboBox, QLineEdit, QSpinBox, QFontComboBox, QFileDialog,
     QProgressBar, QMessageBox, QScrollArea, QToolButton, QButtonGroup, QListWidget,
-    QListWidgetItem, QListView, QSplitter, QSizePolicy, QGridLayout, QSlider)
+    QListWidgetItem, QListView, QSplitter, QSizePolicy, QGridLayout, QSlider, QColorDialog)
 from . import video
 
 
@@ -153,6 +153,29 @@ class VideoDialog(QDialog):
         self.font.setMinimumWidth(100); self.font.setMaximumWidth(240)
         self.font_size = QSpinBox(); self.font_size.setRange(20, 100); self.font_size.setValue(self.options['font_size'])
         self.font_size.setFixedWidth(76); self.font_size.setSuffix(' px'); self.font_size.setToolTip('720px 짧은 변 기준 크기 · 영상 크기에 비례해 조정됩니다.')
+        # Title size: every layout keeps its own proportion, scaled from 36 px.
+        self.title_size = QSpinBox(); self.title_size.setRange(video.TITLE_MIN, video.TITLE_MAX)
+        self.title_size.setValue(self.options['title_size'])
+        self.title_size.setFixedWidth(74); self.title_size.setSuffix(' px')
+        self.title_size.setToolTip('제목 글씨 크기입니다(기본 36px). 템플릿마다 그 비율대로 커지거나 작아집니다.')
+        # Colour theme: one palette for any template; '템플릿 기본 색' keeps it as designed.
+        self.color_theme = QComboBox(); self.color_theme.setMinimumWidth(150)
+        for key, label in video.COLOR_THEME_LABELS.items():
+            self.color_theme.addItem(label, key)
+        self.color_theme.setCurrentIndex(max(0, self.color_theme.findData(self.options['color_theme'])))
+        self.color_theme.setToolTip('템플릿은 그대로 두고 색 조합만 바꿉니다. 미리보기에서 바로 확인하세요.')
+        self.swatch = QLabel(); self.swatch.setFixedSize(74, 26)
+        self.swatch.setToolTip('선택한 색 조합: 배경 · 그라데이션 · 글자 · 포인트 색')
+        # The user's own point colour, on top of any palette ('자동' = palette's own).
+        self.custom_accent = self.options['custom_accent']
+        self.accent_button = QPushButton('포인트 색')
+        self.accent_button.setFixedWidth(96)
+        self.accent_button.setToolTip('강조 색만 직접 고릅니다. 색 조합의 나머지 색은 그대로입니다.')
+        self.accent_button.clicked.connect(self.choose_accent)
+        self.accent_clear = QPushButton('자동')
+        self.accent_clear.setFixedWidth(52)
+        self.accent_clear.setToolTip('직접 고른 포인트 색을 지우고 색 조합의 포인트 색으로 돌아갑니다.')
+        self.accent_clear.clicked.connect(self.clear_accent)
         self.background = QLineEdit(self.options['background']); self.background.setReadOnly(True)
         bg = QWidget(); bg_layout = QHBoxLayout(bg); bg_layout.setContentsMargins(0,0,0,0)
         bg_layout.addWidget(self.background, 1)
@@ -171,7 +194,10 @@ class VideoDialog(QDialog):
         for i, row in enumerate(rows): self.cue.addItem(f'{i+1}. {row["text"].replace(chr(10), " ")[:55]}', row['text'])
         if rows: self.cue.setCurrentIndex(1)
         self.title.setPlaceholderText('곡 제목'); self.artist.setPlaceholderText('가수명 또는 부제')
-        form.addWidget(QLabel('제목'),0,0); form.addWidget(self.title,0,1)
+        title_row = QWidget(); title_layout = QHBoxLayout(title_row); title_layout.setContentsMargins(0,0,0,0)
+        title_layout.addWidget(self.title, 1)
+        title_layout.addWidget(QLabel('제목 크기')); title_layout.addWidget(self.title_size)
+        form.addWidget(QLabel('제목'),0,0); form.addWidget(title_row,0,1)
         form.addWidget(QLabel('가수'),0,2); form.addWidget(self.artist,0,3)
         typography = QWidget(); type_row = QHBoxLayout(typography); type_row.setContentsMargins(0,0,0,0)
         type_row.addWidget(self.font,1); type_row.addWidget(QLabel('크기')); type_row.addWidget(self.font_size); type_row.addStretch()
@@ -181,10 +207,17 @@ class VideoDialog(QDialog):
         form.addWidget(QLabel('인코더'),2,2); form.addWidget(self.encoder,2,3)
         form.addWidget(QLabel('배경 사진'),3,0); form.addWidget(bg,3,1,1,3)
         form.addWidget(QLabel('배경 어둡기'),4,0); form.addWidget(dim_row,4,1,1,3)
-        form.addWidget(QLabel('미리 볼 줄'),5,0); form.addWidget(self.cue,5,1,1,3)
+        colors_row = QWidget(); colors_layout = QHBoxLayout(colors_row); colors_layout.setContentsMargins(0,0,0,0)
+        colors_layout.addWidget(self.color_theme, 1); colors_layout.addWidget(self.swatch)
+        colors_layout.addWidget(self.accent_button); colors_layout.addWidget(self.accent_clear)
+        colors_layout.addStretch()
+        colors_row.setToolTip('템플릿은 그대로 두고 색 조합만 바꿉니다.')
+        form.addWidget(QLabel('색 조합'),5,0); form.addWidget(colors_row,5,1,1,3)
+        form.addWidget(QLabel('미리 볼 줄'),6,0); form.addWidget(self.cue,6,1,1,3)
         form.setColumnStretch(1,1); form.setColumnStretch(3,1)
+        self.paint_swatch()
         controls_scroll = QScrollArea(); controls_scroll.setWidgetResizable(True); controls_scroll.setFrameShape(QScrollArea.NoFrame)
-        controls_scroll.setWidget(self.form_widget); controls_scroll.setMinimumHeight(190); controls_scroll.setMaximumHeight(245)
+        controls_scroll.setWidget(self.form_widget); controls_scroll.setMinimumHeight(190); controls_scroll.setMaximumHeight(280)
         right_layout.addWidget(controls_scroll)
         splitter.addWidget(right); splitter.setChildrenCollapsible(False)
         splitter.setStretchFactor(0,0); splitter.setStretchFactor(1,1); splitter.setSizes([435,700])
@@ -218,6 +251,8 @@ class VideoDialog(QDialog):
         for widget in (self.size, self.cue): widget.currentIndexChanged.connect(self.schedule)
         for widget in (self.title, self.artist, self.background): widget.textChanged.connect(self.schedule)
         self.font.currentFontChanged.connect(self.schedule); self.font_size.valueChanged.connect(self.schedule)
+        self.title_size.valueChanged.connect(self.schedule)
+        self.color_theme.currentIndexChanged.connect(self.color_theme_changed)
         self.dim.valueChanged.connect(self.dim_changed)
         self.encoder.currentIndexChanged.connect(self.encoder_changed)
         self.populate_gallery()
@@ -275,7 +310,7 @@ class VideoDialog(QDialog):
         export writes, not an approximation of it.
         """
         options = options or self.read_options()
-        design = video.CATALOG[options['template']]
+        design = video.design_for(options['template'], options['color_theme'], options['custom_accent'])
         plan = self.playback_plan(design)
         if plan is not None:
             item = video.frame_state(plan, moment)
@@ -307,7 +342,8 @@ class VideoDialog(QDialog):
         Cached per card/non-card layout because only a lyric card carries the
         gap preview and the scroll flag; the rows and duration fix the rest.
         """
-        design = design or video.CATALOG[self.options['template']]
+        design = design or video.design_for(self.options['template'], self.options['color_theme'],
+                                           self.options['custom_accent'])
         card = design['layout'] == 'lyricscard'
         cached = self.playback_plan_cache
         if cached is not None and cached[0] == card:
@@ -486,7 +522,7 @@ class VideoDialog(QDialog):
     def template_changed(self, *_):
         self.active_style = video.CATALOG[self.template.currentData()]['style']
         self.style_buttons[self.active_style].setChecked(True)
-        self.populate_gallery(); self.schedule()
+        self.populate_gallery(); self.paint_swatch(); self.schedule()
 
     def populate_gallery(self):
         self.gallery.blockSignals(True)
@@ -528,8 +564,61 @@ class VideoDialog(QDialog):
     def read_options(self):
         return video.settings(dict(template=self.template.currentData(), size=self.size.currentText(),
             title=self.title.text(), artist=self.artist.text(), font=self.font.currentFont().family(),
-            font_size=self.font_size.value(), background=self.background.text(),
-            dim=self.dim.value(), encoder=self.encoder.currentData()))
+            font_size=self.font_size.value(), title_size=self.title_size.value(),
+            background=self.background.text(), dim=self.dim.value(), encoder=self.encoder.currentData(),
+            color_theme=self.color_theme.currentData(), custom_accent=self.custom_accent))
+
+    def paint_swatch(self):
+        """A small strip of the chosen palette: background, wash, ink, accent."""
+        design = video.design_for(self.template.currentData() or self.options['template'],
+                                  self.color_theme.currentData(), self.custom_accent)
+        width, height = self.swatch.width(), self.swatch.height()
+        image = QImage(width, height, QImage.Format_RGB32)
+        painter = QPainter(image)
+        try:
+            wash = QLinearGradient(0, 0, width, 0)
+            wash.setColorAt(0, QColor(design['gradient'])); wash.setColorAt(1, QColor(design['background']))
+            painter.fillRect(0, 0, width, height, wash)
+            painter.setPen(Qt.NoPen); painter.setBrush(QColor(design['ink']))
+            painter.drawRoundedRect(int(width*.10), int(height*.38), int(width*.50), max(2, int(height*.24)), 3, 3)
+            painter.setBrush(QColor(design['accent']))
+            painter.drawEllipse(int(width*.74), int(height*.30), int(width*.18), int(width*.18))
+        finally:
+            painter.end()
+        self.swatch.setPixmap(QPixmap.fromImage(image.scaled(width, height, Qt.IgnoreAspectRatio,
+                                                             Qt.SmoothTransformation)))
+        chosen = self.custom_accent or design['accent']
+        self.accent_button.setText(self.custom_accent.upper() if self.custom_accent else '포인트 색')
+        self.accent_button.setStyleSheet(
+            'QPushButton {background: %s; color: %s; border: 1px solid #8b97a5; border-radius: 4px; padding: 2px;}'
+            % (chosen, '#ffffff' if QColor(chosen).lightness() < 140 else '#1b1b1f'))
+        self.accent_clear.setEnabled(bool(self.custom_accent))
+
+    def choose_accent(self):
+        start = QColor(self.custom_accent or self.swatch_accent())
+        chosen = QColorDialog.getColor(start, self, '포인트 색 선택')
+        if not chosen.isValid():
+            return
+        self.custom_accent = chosen.name().lower()
+        self.paint_swatch()
+        self.schedule()
+
+    def clear_accent(self):
+        if not self.custom_accent:
+            return
+        self.custom_accent = ''
+        self.paint_swatch()
+        self.schedule()
+
+    def swatch_accent(self):
+        """The palette's own accent, used as the starting colour of the picker."""
+        design = video.design_for(self.template.currentData() or self.options['template'],
+                                  self.color_theme.currentData())
+        return design['accent']
+
+    def color_theme_changed(self, *_):
+        self.paint_swatch()
+        self.schedule()
 
     def dim_changed(self, value):
         self.dim_value.setText(f'{int(value)}%')

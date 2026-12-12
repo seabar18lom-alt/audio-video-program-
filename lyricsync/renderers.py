@@ -55,13 +55,77 @@ SCROLL_SECONDS = .38
 DEFAULT_DIM = 40
 DIM_MIN, DIM_MAX = 0, 90
 
+# 제목 크기: the title's pixel size at a 720px short edge. 36 is what every
+# template was designed with, so each layout keeps its own proportion by
+# scaling from this one number instead of from a per-layout constant.
+DEFAULT_TITLE_SIZE = 36
+TITLE_MIN, TITLE_MAX = 16, 100
+# A title may shrink to this size so an over-large 제목 크기 never fails a frame.
+TITLE_FLOOR = 10
+
+
+# ---------------------------------------------------------------- colour helpers
+def mix_colours(first, second, share):
+    """A colour `share` of the way from `first` to `second` (0..1)."""
+    a, b = QColor(first), QColor(second)
+    share = max(0.0, min(1.0, float(share)))
+    return QColor(int(round(a.red()*(1-share) + b.red()*share)),
+                  int(round(a.green()*(1-share) + b.green()*share)),
+                  int(round(a.blue()*(1-share) + b.blue()*share)))
+
+
+# ---------------------------------------------------------------- title sizing
+def title_ratio(ctx):
+    """The saved 제목 크기 over the 36 every template was designed with."""
+    value = ctx.options.get('title_size', DEFAULT_TITLE_SIZE)
+    if isinstance(value, bool) or not isinstance(value, int) or not TITLE_MIN <= value <= TITLE_MAX:
+        value = DEFAULT_TITLE_SIZE
+    return value/DEFAULT_TITLE_SIZE
+
+
+def title_pixels(ctx, base):
+    """Pixel size of the title; `base` is the size the layout uses at 36.
+
+    Poster, lyric card and the others keep their own proportion this way: a
+    layout that draws the title at 48 px at 36 draws it at 96 px at 72.
+    """
+    return max(8.0, float(base)*title_ratio(ctx))
+
+
+def title_boxes(ctx, title_box, artist_box, room=None):
+    """Title and artist boxes for the current 제목 크기.
+
+    At 36 both boxes are returned untouched, so every template keeps exactly
+    the composition it was designed with. A larger title grows downward as far
+    as the layout's free `room` below the artist line allows and the artist
+    line follows it down, so a big title never lands on the artist name.
+    """
+    if artist_box is None or title_ratio(ctx) <= 1.0:
+        return title_box, artist_box
+    gap = max(1.0*ctx.scale, ctx.h*.008)
+    room = max(0.0, float(ctx.h*.03 if room is None else room))
+    limit = artist_box.bottom() + room - artist_box.height() - gap
+    height = min(title_box.height()*title_ratio(ctx),
+                 max(title_box.height(), limit - title_box.top()))
+    title_box = QRectF(title_box.x(), title_box.y(), title_box.width(), height)
+    artist_box = QRectF(artist_box.x(), title_box.bottom()+gap,
+                        artist_box.width(), artist_box.height())
+    return title_box, artist_box
+
 
 # ---------------------------------------------------------------- text fitting
-def draw_fitted(painter, rect, text, family, size, color, bold=False, alignment=Qt.AlignCenter):
+def draw_fitted(painter, rect, text, family, size, color, bold=False, alignment=Qt.AlignCenter,
+                minimum=None):
+    """Draw text at `size` px, shrinking until it fits the rect.
+
+    `minimum` is the smallest size still tried; by default a text may shrink to
+    45 % of its size, while the title passes a fixed floor so a large 제목 크기
+    that does not fit its box still draws instead of failing the frame.
+    """
     if not text: return
     flags = alignment | Qt.TextWordWrap
-    minimum = max(14, int(size*.45))
-    for pixels in range(int(size), minimum-1, -1):
+    floor = max(8, int(size*.45)) if minimum is None else max(6, int(minimum))
+    for pixels in range(max(1, int(size)), floor-1, -1):
         font = QFont(family); font.setPixelSize(pixels); font.setBold(bold)
         metrics = QFontMetricsF(font)
         bounds = metrics.boundingRect(rect, flags, text)
@@ -363,6 +427,11 @@ class RenderContext:
         return self.design['palette'] == 'light'
 
     @property
+    def themed(self):
+        """True when a colour theme other than the template's own is applied."""
+        return self.design.get('theme', 'template') != 'template'
+
+    @property
     def ink(self):
         return self.design['ink']
 
@@ -424,16 +493,26 @@ def _draw_plate(ctx):
     if ctx.picture is not None:
         scaled = ctx.picture.scaled(w, h, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation)
         p.drawImage(int((w-scaled.width())/2), int((h-scaled.height())/2), scaled)
-        cover = QColor(245, 240, 231, dim_alpha(ctx.options)) if ctx.light \
-            else QColor(5, 10, 18, dim_alpha(ctx.options))
+        if ctx.themed:
+            # The chosen theme's own background tints the photo, like the template does.
+            cover = QColor(ctx.design['background'])
+            cover.setAlpha(dim_alpha(ctx.options))
+        elif ctx.light:
+            cover = QColor(245, 240, 231, dim_alpha(ctx.options))
+        else:
+            cover = QColor(5, 10, 18, dim_alpha(ctx.options))
         p.fillRect(QRectF(0, 0, w, h), cover)
 
 
-def _draw_header(ctx, title_box, artist_box, align, title_size):
+def _draw_header(ctx, title_box, artist_box, align, base, room=None, artist_base=None):
+    """Title and artist line, with the saved 제목 크기 and the layout's proportion."""
+    if ctx.options['title'].strip():
+        title_box, artist_box = title_boxes(ctx, title_box, artist_box, room)
     draw_fitted(ctx.painter, title_box, ctx.options['title'], ctx.options['font'],
-                title_size, ctx.ink, True, align)
-    draw_fitted(ctx.painter, artist_box, ctx.options['artist'], ctx.options['font'],
-                20*ctx.scale, ctx.accent, False, align)
+                title_pixels(ctx, base), ctx.ink, True, align, minimum=TITLE_FLOOR)
+    if artist_box is not None:
+        draw_fitted(ctx.painter, artist_box, ctx.options['artist'], ctx.options['font'],
+                    artist_base or 20*ctx.scale, ctx.accent, False, align)
 
 
 def _karaoke_colours(ctx):
@@ -542,15 +621,33 @@ def _render_lyricscard(ctx):
     fading to an empty panel.
     """
     p, w, h, options = ctx.painter, ctx.w, ctx.h, ctx.options
+    # A colour theme gives the card a background of its own; the template's own
+    # look keeps the photo (or the bare dark field) it always had.
+    if ctx.themed:
+        p.fillRect(QRectF(0, 0, w, h), QColor(ctx.design['background']))
+        wash = QLinearGradient(0, 0, w, h)
+        wash.setColorAt(0, QColor(ctx.design['gradient']))
+        wash.setColorAt(1, QColor(ctx.design['background']))
+        p.fillRect(QRectF(0, 0, w, h), wash)
     # Reuse image for blurred background. QImage scaling is fast and offline.
     if ctx.picture is not None:
         small = ctx.picture.scaled(max(20, w//28), max(20, h//28),
                                    Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation)
         blur = small.scaled(w, h, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
         p.drawImage(0, 0, blur)
-    p.fillRect(QRectF(0, 0, w, h), QColor(0, 0, 0, dim_alpha(ctx.options)))
+    if ctx.picture is not None or not ctx.themed:
+        # The photo is darkened from the slider; a theme's own background is not.
+        p.fillRect(QRectF(0, 0, w, h), QColor(0, 0, 0, dim_alpha(ctx.options)))
     sc = min(w, h)/720
     accent = ctx.accent
+    # The card's own text: the theme's ink stays readable on a light palette.
+    if ctx.light:
+        current_colour = QColor(ctx.ink)
+        adjacent_colour = mix_colours(ctx.ink, ctx.design['background'], .42)
+    else:
+        current_colour = QColor(LYRIC_CURRENT)
+        adjacent_colour = QColor(LYRIC_ADJACENT)
+    artist_colour = '#e2dce7' if not ctx.light else mix_colours(ctx.ink, ctx.design['background'], .22).name()
     # Album art on the left, lyric column on the right. Portrait stacks them.
     if w >= h:
         diameter = min(h*.46, w*.30)
@@ -558,15 +655,20 @@ def _render_lyricscard(ctx):
         panel = QRectF(w*.45, h*.245, w*.50, h*.585)
         title_box, artist_box = (QRectF(panel.left(), h*.05, panel.width(), h*.10),
                                  QRectF(panel.left(), h*.148, panel.width(), h*.055))
+        room = h*.04
     else:
         diameter = min(w*.60, h*.235)
         art = QRectF(w*.5-diameter/2, h*.345-diameter/2, diameter, diameter)
         panel = QRectF(w*.06, h*.50, w*.88, h*.39)
         title_box, artist_box = (QRectF(w*.08, h*.045, w*.84, h*.065),
                                  QRectF(w*.12, h*.115, w*.76, h*.045))
-    draw_fitted(p, title_box, options['title'], options['font'], 45*sc, '#ffffff', True)
+        room = h*.06
+    if options['title'].strip():
+        title_box, artist_box = title_boxes(ctx, title_box, artist_box, room)
+    draw_fitted(p, title_box, options['title'], options['font'], title_pixels(ctx, 45*sc),
+                ctx.ink, True, minimum=TITLE_FLOOR)
     if options['artist']:
-        draw_fitted(p, artist_box, options['artist'], options['font'], 20*sc, '#e2dce7')
+        draw_fitted(p, artist_box, options['artist'], options['font'], 20*sc, artist_colour)
     path = QPainterPath(); path.addEllipse(art)
     p.save(); p.setClipPath(path)
     if ctx.picture is not None:
@@ -578,8 +680,10 @@ def _render_lyricscard(ctx):
         _draw_record(ctx, art, (ctx.time or 0)*48 % 360)
     p.restore()
     p.setPen(QPen(QColor(255, 255, 255, 120), max(1., 2*sc))); p.setBrush(Qt.NoBrush); p.drawEllipse(art)
-    p.setPen(Qt.NoPen); p.setBrush(QColor(5, 7, 12, 150)); p.drawRoundedRect(panel, 18*sc, 18*sc)
-    p.setBrush(Qt.NoBrush); p.setPen(QPen(QColor(255, 255, 255, 26), max(1., 1.5*sc)))
+    panel_fill = QColor(255, 255, 255, 176) if ctx.light else QColor(5, 7, 12, 150)
+    p.setPen(Qt.NoPen); p.setBrush(panel_fill); p.drawRoundedRect(panel, 18*sc, 18*sc)
+    p.setBrush(Qt.NoBrush); p.setPen(QPen(QColor(0, 0, 0, 26) if ctx.light else QColor(255, 255, 255, 26),
+                                          max(1., 1.5*sc)))
     p.drawRoundedRect(panel, 18*sc, 18*sc)
     previous, nxt = ctx.adjacent or ('', '')
     text = ctx.text
@@ -618,7 +722,7 @@ def _render_lyricscard(ctx):
         if fill > 0:
             p.fillRect(QRectF(channel.x(), channel.y(), channel.width()*fill, channel.height()), QColor(accent))
             p.fillRect(QRectF(channel.x()+channel.width()*fill-max(1., 2*sc), channel.y()-max(1., 2*sc),
-                              max(2., 3*sc), channel.height()+max(2., 4*sc)), QColor('#ffffff'))
+                              max(2., 3*sc), channel.height()+max(2., 4*sc)), QColor(ctx.ink))
         for i, line in enumerate((previous, nxt)):
             if line:
                 area = row_rect(0 if i == 0 else 2)
@@ -628,15 +732,17 @@ def _render_lyricscard(ctx):
                 for limit in (len(line), 90, 60, 40):
                     try:
                         draw_fitted(p, region, line if limit == len(line) else line[:limit].rstrip()+'…',
-                                    options['font'], size, LYRIC_ADJACENT, False)
+                                    options['font'], size, adjacent_colour, False)
                         break
                     except ValueError:
                         continue
         if text:
             region = QRectF(band.x()+band.width()*.02, band.top()+band.height()*.06,
                             band.width()*.96, band.height()*.76)
-            current = QColor(LYRIC_ADJACENT) if waiting else QColor(LYRIC_CURRENT)
-            base = QColor(LYRIC_ADJACENT) if waiting else QColor(255, 255, 255, LYRIC_BASE_ALPHA)
+            current = QColor(adjacent_colour) if waiting else QColor(current_colour)
+            base = QColor(adjacent_colour) if waiting else QColor(current_colour)
+            if not waiting:
+                base.setAlpha(LYRIC_BASE_ALPHA)
             draw_karaoke(p, region, text, options['font'], options['font_size']*sc,
                          current, base, fill, True, 2)
     finally:
@@ -661,7 +767,7 @@ def _render_center(ctx):
     margin, title_box, artist_box, box = _standard_boxes(ctx)
     p.fillRect(QRectF(margin, h*.09, 46*scale, 4*scale), QColor(ctx.accent))
     _draw_cinematic_bars(ctx)
-    _draw_header(ctx, title_box, artist_box, Qt.AlignCenter, 30*scale)
+    _draw_header(ctx, title_box, artist_box, Qt.AlignCenter, 30*scale, h*.05)
     _draw_lyric_line(ctx, box, Qt.AlignCenter)
     _draw_footer(ctx, margin)
 
@@ -677,7 +783,7 @@ def _render_frame(ctx):
     p.drawRect(QRectF(w*.05, h*.055, w*.9, h*.89))
     p.fillRect(QRectF(w*.42, h*.33, w*.16, 3*scale), QColor(ctx.accent))
     _draw_cinematic_bars(ctx)
-    _draw_header(ctx, title_box, artist_box, Qt.AlignCenter, 30*scale)
+    _draw_header(ctx, title_box, artist_box, Qt.AlignCenter, 30*scale, h*.05)
     _draw_lyric_line(ctx, box, Qt.AlignCenter)
     _draw_footer(ctx, margin)
 
@@ -693,7 +799,7 @@ def _render_left(ctx):
     p.fillRect(QRectF(margin, h*.35, 4*scale, h*.39), QColor(ctx.accent))
     box = QRectF(margin+24*scale, h*.36, ctx.w-2*margin-24*scale, h*.37)
     _draw_cinematic_bars(ctx)
-    _draw_header(ctx, title_box, artist_box, align, 30*scale)
+    _draw_header(ctx, title_box, artist_box, align, 30*scale, h*.05)
     _draw_lyric_line(ctx, box, align)
     _draw_footer(ctx, margin)
 
@@ -709,7 +815,7 @@ def _render_bottom(ctx):
     p.fillRect(QRectF(0, h*.62, w, h*.32), band)
     box = QRectF(margin, h*.65, w-2*margin, h*.25)
     _draw_cinematic_bars(ctx)
-    _draw_header(ctx, title_box, artist_box, Qt.AlignCenter, 30*ctx.scale)
+    _draw_header(ctx, title_box, artist_box, Qt.AlignCenter, 30*ctx.scale, h*.05)
     _draw_lyric_line(ctx, box, Qt.AlignCenter)
     _draw_footer(ctx, margin)
 
@@ -726,7 +832,7 @@ def _render_poster(ctx):
     box = QRectF(margin, h*.53, w-2*margin, h*.32)
     p.fillRect(QRectF(w*.32, h*.46, w*.36, 3*scale), QColor(ctx.accent))
     _draw_cinematic_bars(ctx)
-    _draw_header(ctx, title_box, artist_box, Qt.AlignCenter, 48*scale)
+    _draw_header(ctx, title_box, artist_box, Qt.AlignCenter, 48*scale, h*.10)
     _draw_lyric_line(ctx, box, Qt.AlignCenter)
     _draw_footer(ctx, margin)
 
@@ -741,11 +847,13 @@ def _render_split(ctx):
     title_box = QRectF(margin, h*.12, w-2*margin, h*.10)
     artist_box = QRectF(margin, h*.23, w-2*margin, h*.06)
     box = QRectF(margin, h*.36, w-2*margin, h*.37)
+    room = h*.05
     if w > h:
         art = QRectF(w*.07, h*.20, w*.34, h*.60)
         title_box = QRectF(w*.47, h*.16, w*.46, h*.13)
         artist_box = QRectF(w*.47, h*.30, w*.46, h*.07)
         box = QRectF(w*.47, h*.43, w*.46, h*.36)
+        room = h*.10
     else:
         art = QRectF(w*.24, h*.08, w*.52, h*.29)
         title_box = QRectF(margin, h*.40, w-2*margin, h*.09)
@@ -753,7 +861,7 @@ def _render_split(ctx):
         box = QRectF(margin, h*.60, w-2*margin, h*.26)
     _draw_album_art(ctx, art, (.80, .62, .44, .15))
     _draw_cinematic_bars(ctx)
-    _draw_header(ctx, title_box, artist_box, Qt.AlignCenter, 30*scale)
+    _draw_header(ctx, title_box, artist_box, Qt.AlignCenter, 30*scale, room)
     _draw_lyric_line(ctx, box, Qt.AlignCenter)
     _draw_footer(ctx, margin)
 
@@ -775,7 +883,7 @@ def _render_karaoke(ctx):
     glow.setColorAt(1, fade)
     p.fillRect(QRectF(0, 0, w, h), glow)
     _draw_cinematic_bars(ctx)
-    _draw_header(ctx, title_box, artist_box, Qt.AlignCenter, 26*scale)
+    _draw_header(ctx, title_box, artist_box, Qt.AlignCenter, 26*scale, h*.02)
     box = QRectF(margin, h*.27, w-2*margin, h*.42)
     p.save()
     try:
@@ -806,7 +914,7 @@ def _render_dualline(ctx):
     margin = w*.09
     _draw_cinematic_bars(ctx)
     _draw_header(ctx, QRectF(margin, h*.075, w-2*margin, h*.09),
-                 QRectF(margin, h*.17, w-2*margin, h*.045), Qt.AlignCenter, 26*scale)
+                 QRectF(margin, h*.17, w-2*margin, h*.045), Qt.AlignCenter, 26*scale, h*.02)
     previous, nxt = ctx.adjacent or ('', '')
     holder = QColor(ctx.ink); holder.setAlpha(120)
     if previous:
@@ -844,11 +952,9 @@ def _render_glow(ctx):
     halo.setColorAt(1, outer)
     p.fillRect(QRectF(0, 0, w, h), halo)
     _draw_cinematic_bars(ctx)
-    draw_fitted(p, QRectF(margin, h*.10, w-2*margin, h*.09), ctx.options['title'],
-                ctx.options['font'], 28*scale, ctx.ink, True, Qt.AlignCenter)
-    if ctx.options['artist']:
-        draw_fitted(p, QRectF(margin, h*.20, w-2*margin, h*.05), ctx.options['artist'],
-                    ctx.options['font'], 18*scale, ctx.accent, False, Qt.AlignCenter)
+    _draw_header(ctx, QRectF(margin, h*.10, w-2*margin, h*.09),
+                 QRectF(margin, h*.20, w-2*margin, h*.05), Qt.AlignCenter, 28*scale,
+                 h*.06, 18*scale)
     box = QRectF(margin, h*.32, w-2*margin, h*.36)
     p.save()
     try:
@@ -873,11 +979,8 @@ def _render_spectrum(ctx):
     p, w, h, scale = ctx.painter, ctx.w, ctx.h, ctx.scale
     _draw_plate(ctx)
     margin = w*.07
-    draw_fitted(p, QRectF(margin, h*.09, w*.62, h*.09), ctx.options['title'],
-                ctx.options['font'], 36*scale, ctx.ink, True, Qt.AlignLeft | Qt.AlignVCenter)
-    if ctx.options['artist']:
-        draw_fitted(p, QRectF(margin, h*.18, w*.62, h*.05), ctx.options['artist'],
-                    ctx.options['font'], 19*scale, ctx.accent, False, Qt.AlignLeft | Qt.AlignVCenter)
+    _draw_header(ctx, QRectF(margin, h*.09, w*.62, h*.09), QRectF(margin, h*.18, w*.62, h*.05),
+                 Qt.AlignLeft | Qt.AlignVCenter, 36*scale, h*.02, 19*scale)
     box = QRectF(margin, h*.27, w-2*margin, h*.28)
     _draw_lyric_line(ctx, box, Qt.AlignCenter)
     values = bar_values(ctx.spectrum, ctx.time, 64)
@@ -923,6 +1026,7 @@ def _render_vinyl(ctx):
     _draw_plate(ctx)
     angle = (ctx.time or 0)*48 % 360
     margin = w*.07
+    room = h*.05
     if w >= h:
         side = min(h*.60, w*.34)
         art = QRectF(w*.09, h*.5-side/2, side, side)
@@ -937,9 +1041,10 @@ def _render_vinyl(ctx):
         artist_box = QRectF(margin, h*.53, w-2*margin, h*.045)
         box = QRectF(margin, h*.60, w-2*margin, h*.24)
         strip = QRectF(margin, h*.85, w-2*margin, h*.05)
+        room = h*.02
     _draw_record(ctx, art, angle)
     _draw_cinematic_bars(ctx)
-    _draw_header(ctx, title_box, artist_box, Qt.AlignCenter, 34*scale)
+    _draw_header(ctx, title_box, artist_box, Qt.AlignCenter, 34*scale, room)
     _draw_lyric_line(ctx, box, Qt.AlignCenter)
     values = bar_values(ctx.spectrum, ctx.time, 32)
     draw_bars(p, strip, ctx.accent, values, ctx.progress, 32, .36, False, 170)
@@ -992,6 +1097,7 @@ def _render_cassette(ctx):
     _draw_plate(ctx)
     margin = w*.08
     angle = (ctx.time or 0)*220 % 360
+    room = h*.06
     if w >= h:
         body = QRectF(w*.55, h*.14, w*.38, h*.24)
         title_box = QRectF(margin, h*.16, w*.42, h*.10)
@@ -1004,8 +1110,9 @@ def _render_cassette(ctx):
         artist_box = QRectF(margin, h*.42, w-2*margin, h*.04)
         box = QRectF(margin, h*.50, w-2*margin, h*.28)
         strip_y = h*.81
+        room = h*.03
     _draw_cassette(ctx, body, angle)
-    _draw_header(ctx, title_box, artist_box, Qt.AlignLeft | Qt.AlignVCenter, 34*scale)
+    _draw_header(ctx, title_box, artist_box, Qt.AlignLeft | Qt.AlignVCenter, 34*scale, room)
     _draw_lyric_line(ctx, box, Qt.AlignLeft | Qt.AlignVCenter)
     values = bar_values(ctx.spectrum, ctx.time, 40)
     draw_bars(p, QRectF(margin, strip_y, w-2*margin, h*.06), ctx.accent, values,
@@ -1038,11 +1145,9 @@ def _render_rings(ctx):
         p.drawEllipse(centre, radius, radius)
     p.restore()
     margin = w*.08
-    draw_fitted(p, QRectF(margin, h*.10, w-2*margin, h*.09), ctx.options['title'],
-                ctx.options['font'], 30*scale, ctx.ink, True, Qt.AlignCenter)
-    if ctx.options['artist']:
-        draw_fitted(p, QRectF(margin, h*.20, w-2*margin, h*.05), ctx.options['artist'],
-                    ctx.options['font'], 18*scale, ctx.accent, False, Qt.AlignCenter)
+    _draw_header(ctx, QRectF(margin, h*.10, w-2*margin, h*.09),
+                 QRectF(margin, h*.20, w-2*margin, h*.05), Qt.AlignCenter, 30*scale,
+                 h*.07, 18*scale)
     _draw_lyric_line(ctx, QRectF(margin, h*.33, w-2*margin, h*.34), Qt.AlignCenter)
     _draw_progress_bar(ctx, QRectF(margin, h*.84, w-2*margin, max(4., 6*scale)))
 
@@ -1065,11 +1170,9 @@ def _render_focus(ctx):
     p.fillRect(QRectF(0, h*.22, w, h*.60), scrim)
     margin = w*.08
     p.fillRect(QRectF(margin, h*.10, w*.14, max(3., 4*scale)), QColor(ctx.accent))
-    draw_fitted(p, QRectF(margin, h*.15, w-2*margin, h*.07), ctx.options['title'],
-                ctx.options['font'], 24*scale, ctx.ink, True, Qt.AlignLeft | Qt.AlignVCenter)
-    if ctx.options['artist']:
-        draw_fitted(p, QRectF(margin, h*.23, w-2*margin, h*.04), ctx.options['artist'],
-                    ctx.options['font'], 16*scale, ctx.accent, False, Qt.AlignLeft | Qt.AlignVCenter)
+    _draw_header(ctx, QRectF(margin, h*.15, w-2*margin, h*.07),
+                 QRectF(margin, h*.23, w-2*margin, h*.04), Qt.AlignLeft | Qt.AlignVCenter,
+                 24*scale, h*.04, 16*scale)
     box = QRectF(margin, h*.32, w-2*margin, h*.40)
     p.save()
     try:

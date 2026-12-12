@@ -19,7 +19,8 @@ from array import array
 from pathlib import Path
 from PySide6.QtGui import QImage, QImageReader, QPainter, QColor
 from .project import validate
-from .template_catalog import STYLES, CATALOG, FAMILIES, LAYOUT_LABELS
+from .template_catalog import (CATALOG, COLOR_THEMES, COLOR_THEME_LABELS, FAMILIES, LAYOUT_LABELS,
+                               STYLES, design_for)
 from .renderers import (DEFAULT_DIM, DIM_MAX, DIM_MIN, FADE_IN_SECONDS, FADE_OUT_SECONDS,
                         LYRIC_ADJACENT, LYRIC_ADJACENT_RATIO, LYRIC_BASE_ALPHA, LYRIC_CURRENT,
                         RENDERERS, SCROLL_SECONDS, RenderContext, bar_values, dim_alpha,
@@ -34,9 +35,15 @@ SIZES = {'가로 HD · 1280×720': (1280, 720), '가로 FHD · 1920×1080': (192
          '정사각 · 1080×1080': (1080, 1080)}
 # `dim` is the darkness left over the background photo, in percent. 40 % keeps
 # a photo visible instead of the fixed 70~80 % cover the first versions used.
+# `color_theme` is a palette preset ('template' = the colours the template was
+# designed with) and `title_size` the title's pixel size at a 720px short edge;
+# both have a default, so a project saved before them keeps drawing as it did.
 DEFAULTS = dict(template='ytlyrics', size='가로 HD · 1280×720', title='', artist='',
                 font='Malgun Gothic', font_size=48, background='', dim=DEFAULT_DIM,
-                encoder='auto')
+                encoder='auto', color_theme='template', title_size=36, custom_accent='')
+
+# The title size is a pixel size at a 720px short edge, like `font_size`.
+TITLE_MIN, TITLE_MAX, TITLE_DEFAULT = 16, 100, 36
 
 # `auto` keeps a saved project working on a machine without an NVIDIA GPU: the
 # project stores the choice, not the encoder that happened to run last time.
@@ -75,6 +82,18 @@ def settings(value=None):
         raise ValueError('지원하지 않는 영상 템플릿 또는 크기입니다.')
     if isinstance(result['font_size'], bool) or not isinstance(result['font_size'], int) or not 20 <= result['font_size'] <= 100:
         raise ValueError('글자 크기는 20~100이어야 합니다.')
+    # Projects saved before the title size existed have no key: they read as 36.
+    if isinstance(result['title_size'], bool) or not isinstance(result['title_size'], int) \
+            or not TITLE_MIN <= result['title_size'] <= TITLE_MAX:
+        raise ValueError(f'제목 크기는 {TITLE_MIN}~{TITLE_MAX} 사이 정수여야 합니다.')
+    # Same for the colour theme: an unknown key is refused rather than guessed.
+    if not isinstance(result['color_theme'], str) or result['color_theme'] not in COLOR_THEMES:
+        raise ValueError('지원하지 않는 색 조합입니다.')
+    # The user's own point colour ('#rrggbb'), empty when the palette decides it.
+    accent = result['custom_accent']
+    if not isinstance(accent, str) or (accent and not re.fullmatch(r'#[0-9a-fA-F]{6}', accent)):
+        raise ValueError('포인트 색은 #rrggbb 형식이거나 비어 있어야 합니다.')
+    result['custom_accent'] = accent.lower()
     # Projects saved before the dim option have no key and read as the default.
     if isinstance(result['dim'], bool) or not isinstance(result['dim'], int) \
             or not DIM_MIN <= result['dim'] <= DIM_MAX:
@@ -413,7 +432,7 @@ def render_frame(text, options, picture=None, progress=0.0, adjacent=None, words
     image.fill(QColor('#101723'))
     p = QPainter(image); p.setRenderHint(QPainter.Antialiasing)
     try:
-        design = CATALOG[options['template']]
+        design = design_for(options['template'], options['color_theme'], options['custom_accent'])
         context = RenderContext(painter=p, width=w, height=h, options=options, design=design,
                                 picture=picture, text='' if text is None else text,
                                 progress=progress, adjacent=adjacent or ('', ''),
@@ -610,7 +629,7 @@ def export_video(audio, rows, duration, options, destination, cancel=None, progr
                          'NVIDIA 드라이버/GPU를 찾지 못했습니다. 인코더를 "자동" 또는 "CPU"로 바꿔 주세요.')
     encoders = encoder_plan(options['encoder'], ffmpeg)
     picture = background_image(options['background'])
-    design = CATALOG[options['template']]
+    design = design_for(options['template'], options['color_theme'], options['custom_accent'])
     # Only the quiet subtitle family cross-fades; a card keeps its lines on
     # screen and slides them instead, so the lyric never blanks out.
     fades = design['style'] == 'fade'

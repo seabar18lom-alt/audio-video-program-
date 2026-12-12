@@ -9,6 +9,7 @@ The five families are also what the style row in the video studio shows, in
 this order. Keys never change, so a project saved with an older version keeps
 its exact template; only new keys are ever added.
 """
+import re
 STYLES = {
     'karaoke': ('노래방', '노래에 맞춰 글자 색이 채워짐'),
     'lyriccard': ('가사카드', '유튜브형 · 이전·현재·다음 가사'),
@@ -76,6 +77,71 @@ CATALOG = {key: dict(label=label, style=STYLE_MAP[key], palette=palette, layout=
 # Catalog order is the display order inside each family.
 FAMILIES = {family: tuple(key for key, entry in CATALOG.items() if entry['style'] == family)
             for family in STYLES}
+
+# ---------------------------------------------------------------- colour themes
+# `template` (the default) keeps the colours the chosen template was designed
+# with. Every other theme replaces all four colours, so the same composition can
+# be shown in a completely different mood without changing the template: a
+# template is layout + typography, a colour theme is the palette on top of it.
+#
+# label, palette, background, gradient, ink, accent. A light theme also flips
+# `palette`, which is what the renderers use to pick readable outlines, panels
+# and photo covers, so a light preset stays readable on a dark template.
+COLOR_THEME_ENTRIES = [
+    ('template', '템플릿 기본 색', None, None, None, None, None),
+    #                                                               어두운 조합
+    ('cyber', '사이버 네온', 'dark', '#0a0320', '#29125c', '#f4f0ff', '#17f1c7'),
+    ('rosegold', '로즈 골드', 'dark', '#1b1013', '#4a2733', '#fff0f2', '#f2b2a8'),
+    ('deepocean', '딥 오션', 'dark', '#03121e', '#0b3a4d', '#e9fbff', '#46d7e6'),
+    ('crimson', '크림슨 레드', 'dark', '#150507', '#4b1016', '#fff1ef', '#ff5c50'),
+    ('emerald', '에메랄드 민트', 'dark', '#05170f', '#0f4230', '#eafff4', '#4fe3a1'),
+    ('sunset', '선셋 앰버', 'dark', '#1d0e05', '#4f2a0e', '#fff6e7', '#ffb45e'),
+    ('noir', '느와르 골드', 'dark', '#090807', '#241d14', '#f8f2e4', '#d7b165'),
+    ('violet', '바이올렛 스모크', 'dark', '#120a1d', '#341a4a', '#f6f0ff', '#b98bff'),
+    #                                                               밝은 조합
+    ('mono', '모노크롬 화이트', 'light', '#f4f4f6', '#ffffff', '#16171b', '#3f424c'),
+    ('lavender', '라벤더', 'light', '#f2edfb', '#fbf9ff', '#2b2340', '#7a5bc4'),
+    ('warmpaper', '웜 페이퍼', 'light', '#f6efe1', '#fffaf1', '#2f2620', '#b27c48'),
+    ('ice', '아이스 블루', 'light', '#eaf3f9', '#ffffff', '#14303f', '#357fa8'),
+    ('peach', '피치 코랄', 'light', '#fdece5', '#fff7f2', '#4a2a24', '#e0674c'),
+]
+
+COLOR_THEMES = {key: dict(label=label, palette=palette, background=background,
+                          gradient=gradient, ink=ink, accent=accent)
+                for key, label, palette, background, gradient, ink, accent in COLOR_THEME_ENTRIES}
+
+COLOR_THEME_LABELS = {key: theme['label'] for key, theme in COLOR_THEMES.items()}
+DEFAULT_COLOR_THEME = 'template'
+COLOUR_KEYS = ('palette', 'background', 'gradient', 'ink', 'accent')
+HEX_COLOUR = re.compile(r'^#[0-9a-fA-F]{6}$')
+
+
+def color_theme_key(value):
+    """The saved theme key; a project without the key reads as 'template'."""
+    return value if value in COLOR_THEMES else DEFAULT_COLOR_THEME
+
+
+def design_for(template_key, color_theme=DEFAULT_COLOR_THEME, accent=None):
+    """One template's design with the chosen colour theme applied.
+
+    Returned fresh (not cached) so a template added or replaced at runtime is
+    always read as it is now. With 'template' the catalog entry is returned as
+    it is, which keeps every existing project's frames pixel-identical.
+    `accent` is the user's own point colour ('#rrggbb'); it wins over the
+    preset's accent, so one palette can be tuned without losing the rest.
+    """
+    design = dict(CATALOG[template_key])
+    key = color_theme_key(color_theme)
+    design['theme'] = key
+    if key != DEFAULT_COLOR_THEME:
+        theme = COLOR_THEMES[key]
+        for name in COLOUR_KEYS:
+            if theme.get(name):
+                design[name] = theme[name]
+    if isinstance(accent, str) and HEX_COLOUR.match(accent):
+        design['accent'] = accent.lower()
+    return design
+
 
 LAYOUT_LABELS = {
     'center': '중앙에 집중하는 가사', 'frame': '테두리 안에 담은 가사', 'left': '왼쪽 정렬의 여백',
