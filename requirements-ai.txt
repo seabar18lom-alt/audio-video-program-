@@ -1,3 +1,5 @@
 stable-ts>=2.19
-# AI 설치시 torch와 FFmpeg가 필요할 수 있습니다.
-# Demucs는 보컬 분리 옵션을 사용할 때 별도 설치합니다.
+# ASCII only: pip reads this file with the Windows code page (cp949), so a
+# non-ASCII character here stops the install with UnicodeDecodeError.
+# AI setup may also need torch and FFmpeg installed separately.
+# Demucs for vocal separation is installed separately, only if you need it.

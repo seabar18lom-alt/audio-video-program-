@@ -1,7 +1,7 @@
 Lyrics Sync Maker - integrated edition
 
 1. Extract this ZIP once to a folder and leave the folder there.
-2. Double-click: 처음 설치 및 실행.bat
+2. Double-click: setup_and_run.bat  (or 처음 설치 및 실행.bat - same thing)
    Installs UI once and offers optional AI dependencies once. AI may download large files.
 3. On every later start, double-click run.bat (no installation again).
 4. Select the new Karaoke template: 유튜브 원형 아트 · 가사 강조

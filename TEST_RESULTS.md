@@ -203,3 +203,24 @@ QT_QPA_PLATFORM=offscreen /workspace/.venv-test/bin/python -m unittest discover 
 - NVENC의 `-preset p5 -tune hq` 조합과 `-cq 20`이 CPU CRF 20과 체감 화질이 비슷한지(청취·시각 비교 필요).
 - FHD·세로 FHD에서 GPU 인코딩 실패 시 재시도 시간(합성 음원·720p로만 측정).
 - Windows 실기에서의 인코더 콤보 레이아웃(이 컨테이너는 offscreen 렌더링으로 1180×850 화면을 확인했습니다).
+
+
+# Windows 배치 · requirements 인코딩 수정 검증
+
+검증일: 2026-12-12. Linux 컨테이너 / Python 3.12.16 / PySide6 6.12.1(offscreen) / FFmpeg.
+**실제 Windows cmd.exe에서의 실행은 이 환경에서 할 수 없어 검증하지 못했습니다**(아래 미검증 참고).
+
+## 확인한 것
+
+- 원 오류 재현: 수정 전 `requirements-ai.txt`를 cp949로 읽으면 `UnicodeDecodeError: 'cp949' codec can't decode byte 0xec in position 21`. 사용자가 본 메시지와 같은 위치·바이트입니다. 수정 후 같은 파일이 cp949 · utf-8 · utf-8-sig 세 코덱 모두에서 오류 없이 읽힙니다(`requirements-ui.txt` 포함).
+- `run.bat` 수정 전 한글 파일명 바이트 `ec b2 98 ec 9d 8c ...`는 cp949 해석에서 position 7에 이미 잘못된 멀티바이트 시퀀스가 있습니다. 그 결과 인용부호·`&` 경계가 밀려 cmd가 명령을 잘못 쪼갭니다. 수정 후 8개 `.bat` 모두 비ASCII 바이트 0개입니다.
+- 정적 검사(8개 `.bat`): ASCII 전용, UTF-8 BOM 없음, CRLF만 사용(홑 LF 0개), `goto` 대상 레이블 존재, 괄호 균형.
+- `python -m py_compile main.py diagnose.py lyricsync/*.py tests/*.py` 통과.
+- `python -m unittest discover -s tests`: 수정 전(HEAD)과 수정 후 동일하게 **107개 중 실패 1개**.
+  실패는 `test_v02.Editor.test_waveform_decode_and_seek` 하나이고, 이 컨테이너에 QMediaPlayer 백엔드가 없어 재생 위치가 0으로 남는 기존 환경 문제입니다(1단계 기록과 동일). 이번에 파이썬 코드는 바꾸지 않았습니다.
+
+## 미검증
+
+- 한국어 Windows 10/11 로캘의 실제 `cmd.exe`에서 `setup_and_run.bat` → `run.bat` 흐름, `choice` 프롬프트, `.venv` 생성, pip 설치 화면.
+- 한국어 사용자 폴더 경로(예: `C:\Users\김하연\Downloads\...`)에서의 실행.
+- `chcp 65001`을 켠 콘솔에서 한글이 깨지지 않고 보이는지(파이썬 트레이스백 포함).

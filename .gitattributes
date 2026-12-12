@@ -1,0 +1,4 @@
+# Batch files must keep their exact bytes: cmd.exe misparses batch bodies that
+# use LF-only endings, and non-ASCII text inside a .bat breaks it on a cp949 console.
+*.bat -text
+*.cmd -text
