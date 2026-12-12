@@ -16,6 +16,15 @@ A catalog entry whose `layout` is `'particles'` then uses it immediately.
 Particles, 3D lyric motion, shaders: all of that belongs in a renderer like
 this one, not in the template catalog or the encoder.
 
+Two things are shared by every template and therefore live here:
+
+* `dim_alpha(ctx)` is the single source of the background photo's darkness.
+  The user sets `dim` (0..90 %), and each renderer lays that much dark cover
+  over the photo instead of a hard-coded alpha.
+* `draw_karaoke_line(...)` fills the lyric letters themselves left to right.
+  Every karaoke-family template uses it, so the sung part of the line is the
+  letter colour and not just a progress bar underneath.
+
 Everything here is standard-library plus Qt. No model, no paid API.
 """
 from __future__ import annotations
@@ -26,7 +35,7 @@ from typing import Optional
 
 from PySide6.QtCore import Qt, QRectF, QPointF
 from PySide6.QtGui import (QImage, QPainter, QColor, QFont, QFontMetricsF,
-                           QLinearGradient, QPen, QPainterPath)
+                           QLinearGradient, QRadialGradient, QPen, QPainterPath)
 
 # Lyric card contrast: one crisp current line, calmer and smaller neighbours.
 LYRIC_CURRENT = '#ffffff'
@@ -34,9 +43,17 @@ LYRIC_ADJACENT = '#9ea6b2'
 LYRIC_ADJACENT_RATIO = .70
 LYRIC_BASE_ALPHA = 64
 
-# Lyric line cross-fade for the fade and lyric-card styles.
+# Lyric line cross-fade for the fade styles.
 FADE_IN_SECONDS = .32
 FADE_OUT_SECONDS = .24
+
+# A lyric card scrolls one row when the next line takes over. The export and
+# the live preview both derive the animation from this one number.
+SCROLL_SECONDS = .38
+
+# Background photo cover: percent of black laid over the photo (0 = untouched).
+DEFAULT_DIM = 40
+DIM_MIN, DIM_MAX = 0, 90
 
 
 # ---------------------------------------------------------------- text fitting
@@ -124,6 +141,56 @@ def draw_karaoke(p, rect, text, family, size, fill, base, fraction, bold=True, m
     return step
 
 
+def draw_karaoke_outlined(p, rect, text, family, size, fill, base, fraction, outline=None,
+                          outline_width=0.0, glow=None, glow_width=0.0, bold=True, max_lines=2):
+    """Karaoke fill drawn as a path, so the letters can carry an outline or glow.
+
+    This is the traditional 노래방 look: a thick contrasting outline keeps the
+    unsung letters readable on any photo, and the sung part is filled with the
+    accent colour exactly as far as the words have been sung.
+    """
+    fitted = fit_lyric(family, text.replace('\n', ' '), rect, size, bold, max_lines)
+    if fitted is None:
+        raise ValueError('한 화면에 가사가 너무 깁니다. 줄을 나누거나 글자 크기를 줄여주세요.')
+    font, metrics, lines = fitted
+    step = metrics.height()
+    top = rect.center().y() - step*len(lines)/2
+    remaining = max(0.0, min(1.0, float(fraction)))*sum(len(line) for line in lines)
+    p.save()
+    try:
+        for index, line in enumerate(lines):
+            width = metrics.horizontalAdvance(line)
+            left = rect.center().x() - width/2
+            baseline = top + metrics.ascent() + index*step
+            path = QPainterPath(); path.addText(QPointF(left, baseline), font, line)
+            p.setBrush(Qt.NoBrush)
+            if glow is not None and glow_width > 0:
+                for scale, alpha in ((1.0, 16), (.68, 26), (.42, 40), (.22, 58)):
+                    shade = QColor(glow); shade.setAlpha(alpha)
+                    p.setPen(QPen(shade, glow_width*scale, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+                    p.drawPath(path)
+            if outline is not None and outline_width > 0:
+                p.setPen(QPen(QColor(outline), outline_width, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+                p.drawPath(path)
+            p.setPen(Qt.NoPen); p.setBrush(QColor(base)); p.drawPath(path)
+            if remaining > 0:
+                count = min(len(line), remaining)
+                whole = int(count)
+                reach = metrics.horizontalAdvance(line[:whole])
+                if whole < len(line) and count > whole:
+                    reach += (count - whole)*metrics.horizontalAdvance(line[whole])
+                pad = outline_width + glow_width*.3 + 3
+                p.save()
+                p.setClipRect(QRectF(left - pad, baseline - metrics.ascent() - pad, reach + pad,
+                                     step + pad*2))
+                p.setPen(Qt.NoPen); p.setBrush(QColor(fill)); p.drawPath(path)
+                p.restore()
+                remaining -= len(line)
+    finally:
+        p.restore()
+    return step
+
+
 # ---------------------------------------------------------------- fill helpers
 def karaoke_fraction(words, time):
     """How much of a line is sung at `time`, weighted by word length.
@@ -175,6 +242,12 @@ def transition_alpha(local, remaining, length):
     return alpha*alpha*(3-2*alpha)
 
 
+def scroll_amount(value):
+    """Smooth 0..1 for the lyric card's row slide (0 = one row lower)."""
+    value = max(0.0, min(1.0, float(value)))
+    return value*value*(3-2*value)
+
+
 def bar_values(spectrum, time, count=35):
     if spectrum is None or time is None:
         return None
@@ -217,6 +290,24 @@ def draw_bars(p, rect, colour, values=None, progress=0.0, count=35, gap=.34, mir
             p.drawRoundedRect(QRectF(x, rect.bottom()+max(1., rect.height()*.05), width, height*.45), radius, radius)
 
 
+# ---------------------------------------------------------------- background dim
+def dim_percent(options):
+    """The saved '배경 어둡기' percent, clamped to the slider's range."""
+    try:
+        value = float(options.get('dim', DEFAULT_DIM))
+    except (TypeError, ValueError):
+        value = DEFAULT_DIM
+    if not math.isfinite(value):
+        value = DEFAULT_DIM
+    return max(float(DIM_MIN), min(float(DIM_MAX), value))
+
+
+def dim_alpha(options, extra=0.0):
+    """Alpha 0..255 of the dark cover laid over the background photo."""
+    percent = min(100.0, dim_percent(options) + max(0.0, float(extra)))
+    return int(round(percent/100*255))
+
+
 # ---------------------------------------------------------------- context
 @dataclass
 class RenderContext:
@@ -225,6 +316,9 @@ class RenderContext:
     A renderer receives this and draws. `spectrum`, `words` and `time` may be
     None (a still preview, an untimed line, an unanalysed song), so renderers
     fall back to their decorative look instead of failing the frame.
+
+    `upcoming` is the next lyric while an instrumental gap is on screen, and
+    `scroll` is 0..1 for a lyric card's row slide (1 = already in place).
     """
     painter: QPainter
     width: int
@@ -239,6 +333,10 @@ class RenderContext:
     time: Optional[float] = None
     spectrum: object = None
     transition: float = 1.0
+    upcoming: str = ''
+    scroll: float = 1.0
+    gap: bool = False
+    span: Optional[tuple] = None
 
     @property
     def w(self):
@@ -276,6 +374,10 @@ class RenderContext:
     def opacity(self):
         return max(0.0, min(1.0, float(self.transition)))
 
+    @property
+    def fill(self):
+        return frame_fill(self.progress, self.words, self.time)
+
 
 # ---------------------------------------------------------------- registry
 RENDERERS = {}
@@ -307,7 +409,11 @@ def renderer_for(layout_key):
 
 # ---------------------------------------------------------------- shared pieces
 def _draw_plate(ctx):
-    """Background colour, diagonal gradient and the optional photo."""
+    """Background colour, diagonal gradient and the optional photo.
+
+    The photo is covered by exactly the `dim` the user chose, so the same
+    project looks the same everywhere and 0 % leaves the photo untouched.
+    """
     p, w, h = ctx.painter, ctx.w, ctx.h
     image_color = ctx.design['background']
     p.fillRect(QRectF(0, 0, w, h), QColor(image_color))
@@ -318,8 +424,9 @@ def _draw_plate(ctx):
     if ctx.picture is not None:
         scaled = ctx.picture.scaled(w, h, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation)
         p.drawImage(int((w-scaled.width())/2), int((h-scaled.height())/2), scaled)
-        p.fillRect(QRectF(0, 0, w, h),
-                   QColor(245, 240, 231, 210) if ctx.light else QColor(5, 10, 18, 180))
+        cover = QColor(245, 240, 231, dim_alpha(ctx.options)) if ctx.light \
+            else QColor(5, 10, 18, dim_alpha(ctx.options))
+        p.fillRect(QRectF(0, 0, w, h), cover)
 
 
 def _draw_header(ctx, title_box, artist_box, align, title_size):
@@ -329,12 +436,32 @@ def _draw_header(ctx, title_box, artist_box, align, title_size):
                 20*ctx.scale, ctx.accent, False, align)
 
 
+def _karaoke_colours(ctx):
+    """Sung colour, unsung colour and outline for a karaoke lyric."""
+    fill = QColor(ctx.accent)
+    base = QColor(ctx.ink); base.setAlpha(70 if ctx.light else 96)
+    outline = QColor('#ffffff') if ctx.light else QColor('#05070b')
+    outline.setAlpha(210 if ctx.light else 225)
+    return fill, base, outline
+
+
 def _draw_lyric_line(ctx, box, align):
-    """The current lyric line, faded as a whole while a line enters or leaves."""
+    """The current lyric line, faded as a whole while a line enters or leaves.
+
+    Karaoke-family templates fill the letters themselves; the other families
+    keep the plain typographic line.
+    """
     p = ctx.painter
     p.save()
     try:
         p.setOpacity(ctx.opacity)
+        if ctx.style == 'karaoke':
+            fill, base, outline = _karaoke_colours(ctx)
+            size = min(100, int(ctx.options['font_size']*1.2))*ctx.scale
+            draw_karaoke_outlined(p, box, ctx.text, ctx.options['font'], size,
+                                  fill, base, ctx.fill, outline, max(2., 3.5*ctx.scale), None, 0,
+                                  True, 2)
+            return
         if ctx.style == 'motion':
             # Large typography without assuming word-level alignment.
             size = min(100, int(ctx.options['font_size']*1.5))*ctx.scale
@@ -345,15 +472,26 @@ def _draw_lyric_line(ctx, box, align):
         p.restore()
 
 
+def _draw_progress_bar(ctx, rect):
+    """The sung share of the current line, drawn as a clean track and fill."""
+    p = ctx.painter
+    track = QColor(ctx.ink); track.setAlpha(48)
+    p.setPen(Qt.NoPen); p.setBrush(track)
+    p.drawRoundedRect(rect, rect.height()/2, rect.height()/2)
+    fill = max(0.0, min(1.0, ctx.fill))
+    if fill > 0:
+        p.setBrush(QColor(ctx.accent))
+        p.drawRoundedRect(QRectF(rect.x(), rect.y(), max(rect.height(), rect.width()*fill), rect.height()),
+                          rect.height()/2, rect.height()/2)
+
+
 def _draw_footer(ctx, margin):
     """Karaoke bar, real-band bars and the accent rule under the lyric block."""
     p, w, h, scale = ctx.painter, ctx.w, ctx.h, ctx.scale
     if ctx.style == 'karaoke' and ctx.text:
         # Frame accurate line progress; no inaccurate word/phoneme claims.
         bar = QRectF(margin, h*.88, w-2*margin, max(5, 9*scale))
-        p.fillRect(bar, QColor(ctx.ink))
-        p.fillRect(QRectF(bar.x(), bar.y(), bar.width()*max(0, min(1, ctx.progress)), bar.height()),
-                   QColor(ctx.accent))
+        _draw_progress_bar(ctx, bar)
     if ctx.style == 'visualizer':
         # Real band energy when the audio was analysed; decorative otherwise.
         bars = QRectF(margin, h*.785, w-2*margin, h*.055)
@@ -396,7 +534,13 @@ def _draw_album_art(ctx, art, rings=()):
 
 # ---------------------------------------------------------------- lyric card
 def _render_lyricscard(ctx):
-    """Album art, blurred background and previous / current / next lyrics."""
+    """Album art, blurred background and previous / current / next lyrics.
+
+    A line never blanks out between two lyrics: while an instrumental gap plays
+    the next line waits dim in the current slot (kept from `ctx.upcoming`), and
+    when a new line takes over the whole stack slides up one row instead of
+    fading to an empty panel.
+    """
     p, w, h, options = ctx.painter, ctx.w, ctx.h, ctx.options
     # Reuse image for blurred background. QImage scaling is fast and offline.
     if ctx.picture is not None:
@@ -404,7 +548,7 @@ def _render_lyricscard(ctx):
                                    Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation)
         blur = small.scaled(w, h, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
         p.drawImage(0, 0, blur)
-    p.fillRect(QRectF(0, 0, w, h), QColor(0, 0, 0, 175))
+    p.fillRect(QRectF(0, 0, w, h), QColor(0, 0, 0, dim_alpha(ctx.options)))
     sc = min(w, h)/720
     accent = ctx.accent
     # Album art on the left, lyric column on the right. Portrait stacks them.
@@ -431,12 +575,7 @@ def _render_lyricscard(ctx):
         p.drawImage(int(art.center().x()-cover.width()/2), int(art.center().y()-cover.height()/2), cover)
     else:
         # No artwork yet: a vinyl record reads as "music" without claiming a photo.
-        p.fillRect(art, QColor(8, 10, 16))
-        p.setBrush(Qt.NoBrush); p.setPen(QPen(QColor(255, 255, 255, 34), max(1., 1.2*sc)))
-        for fraction in (.94, .80, .66, .52):
-            p.drawEllipse(art.center(), diameter*fraction/2, diameter*fraction/2)
-        p.setPen(Qt.NoPen); p.setBrush(QColor(accent)); p.drawEllipse(art.center(), diameter*.17, diameter*.17)
-        p.setBrush(QColor(9, 11, 17)); p.drawEllipse(art.center(), diameter*.025, diameter*.025)
+        _draw_record(ctx, art, (ctx.time or 0)*48 % 360)
     p.restore()
     p.setPen(QPen(QColor(255, 255, 255, 120), max(1., 2*sc))); p.setBrush(Qt.NoBrush); p.drawEllipse(art)
     p.setPen(Qt.NoPen); p.setBrush(QColor(5, 7, 12, 150)); p.drawRoundedRect(panel, 18*sc, 18*sc)
@@ -444,15 +583,25 @@ def _render_lyricscard(ctx):
     p.drawRoundedRect(panel, 18*sc, 18*sc)
     previous, nxt = ctx.adjacent or ('', '')
     text = ctx.text
-    if not text: previous, nxt = '', ''
+    waiting = False
+    if not text and ctx.upcoming:
+        # Instrumental gap: keep the next line on screen, dim and unsung.
+        text, waiting, nxt = ctx.upcoming, True, ''
+    if not text:
+        previous, nxt = '', nxt
     if '\n' in text and not nxt:
         parts = text.split('\n', 1); text, nxt = parts[0], parts[1]
-    fill = frame_fill(ctx.progress, ctx.words, ctx.time)
+    fill = 0.0 if waiting else frame_fill(ctx.progress, ctx.words, ctx.time)
+    shares = ((0.0, .28), (.28, .44), (.72, .28))
+    row_height = panel.height()*shares[1][1]
+    # One row lower until the slide settles; the first line simply appears.
+    slide = 0.0 if not previous else (1.0-scroll_amount(ctx.scroll))*row_height
     # One opacity group for the lyric block: a line fades in and out as a whole.
     p.save()
     try:
         p.setOpacity(ctx.opacity)
-        shares = ((0.0, .28), (.28, .44), (.72, .28))
+        p.setClipRect(panel)
+        p.translate(0, slide)
 
         def row_rect(index):
             top, share = shares[index]
@@ -486,8 +635,10 @@ def _render_lyricscard(ctx):
         if text:
             region = QRectF(band.x()+band.width()*.02, band.top()+band.height()*.06,
                             band.width()*.96, band.height()*.76)
+            current = QColor(LYRIC_ADJACENT) if waiting else QColor(LYRIC_CURRENT)
+            base = QColor(LYRIC_ADJACENT) if waiting else QColor(255, 255, 255, LYRIC_BASE_ALPHA)
             draw_karaoke(p, region, text, options['font'], options['font_size']*sc,
-                         QColor(LYRIC_CURRENT), QColor(255, 255, 255, LYRIC_BASE_ALPHA), fill, True, 2)
+                         current, base, fill, True, 2)
     finally:
         p.restore()
     # Real band energy under the lyric column (landscape) or above it (portrait).
@@ -608,3 +759,329 @@ def _render_split(ctx):
 
 
 register_renderer('split', _render_split)
+
+
+# ---------------------------------------------------------------- 노래방
+def _render_karaoke(ctx):
+    """Traditional 노래방: huge outlined letters filled by the song itself."""
+    p, w, h, scale = ctx.painter, ctx.w, ctx.h, ctx.scale
+    _draw_plate(ctx)
+    margin, title_box, artist_box, _box = _standard_boxes(ctx)
+    # A soft spotlight behind the letters keeps them readable on a photo.
+    glow = QRadialGradient(QPointF(w*.5, h*.5), max(w, h)*.55)
+    tint = QColor(ctx.accent); tint.setAlpha(46)
+    glow.setColorAt(0, tint)
+    fade = QColor(ctx.accent); fade.setAlpha(0)
+    glow.setColorAt(1, fade)
+    p.fillRect(QRectF(0, 0, w, h), glow)
+    _draw_cinematic_bars(ctx)
+    _draw_header(ctx, title_box, artist_box, Qt.AlignCenter, 26*scale)
+    box = QRectF(margin, h*.27, w-2*margin, h*.42)
+    p.save()
+    try:
+        p.setOpacity(ctx.opacity)
+        fill, base, outline = _karaoke_colours(ctx)
+        draw_karaoke_outlined(p, box, ctx.text, ctx.options['font'],
+                              min(100, int(ctx.options['font_size']*1.45))*scale,
+                              fill, base, ctx.fill, outline, max(2., 4.5*scale), None, 0, True, 2)
+    finally:
+        p.restore()
+    # Bottom machine bar: track, fill and the sung percentage in dots.
+    bar = QRectF(margin, h*.82, w-2*margin, max(6., 11*scale))
+    _draw_progress_bar(ctx, bar)
+    p.setPen(Qt.NoPen)
+    for index in range(5):
+        dot = QColor(ctx.ink); dot.setAlpha(90)
+        p.setBrush(dot)
+        p.drawEllipse(QPointF(w*.5 + (index-2)*w*.035, h*.90), max(1.5, 2.4*scale), max(1.5, 2.4*scale))
+
+
+register_renderer('karaoke', _render_karaoke)
+
+
+def _render_dualline(ctx):
+    """Current line sung larger, the next line previewed underneath."""
+    p, w, h, scale = ctx.painter, ctx.w, ctx.h, ctx.scale
+    _draw_plate(ctx)
+    margin = w*.09
+    _draw_cinematic_bars(ctx)
+    _draw_header(ctx, QRectF(margin, h*.075, w-2*margin, h*.09),
+                 QRectF(margin, h*.17, w-2*margin, h*.045), Qt.AlignCenter, 26*scale)
+    previous, nxt = ctx.adjacent or ('', '')
+    holder = QColor(ctx.ink); holder.setAlpha(120)
+    if previous:
+        draw_fitted(p, QRectF(margin, h*.245, w-2*margin, h*.07), previous,
+                    ctx.options['font'], ctx.options['font_size']*scale*.6, holder, False, Qt.AlignCenter)
+    current = QRectF(margin, h*.33, w-2*margin, h*.33)
+    p.save()
+    try:
+        p.setOpacity(ctx.opacity)
+        fill, base, outline = _karaoke_colours(ctx)
+        draw_karaoke_outlined(p, current, ctx.text, ctx.options['font'],
+                              min(100, int(ctx.options['font_size']*1.25))*scale,
+                              fill, base, ctx.fill, outline, max(2., 3.5*scale), None, 0, True, 2)
+    finally:
+        p.restore()
+    if nxt:
+        preview = QColor(ctx.accent); preview.setAlpha(190)
+        draw_fitted(p, QRectF(margin, h*.69, w-2*margin, h*.09), '♪ ' + nxt,
+                    ctx.options['font'], ctx.options['font_size']*scale*.62, preview, False, Qt.AlignCenter)
+    _draw_progress_bar(ctx, QRectF(margin, h*.845, w-2*margin, max(5., 8*scale)))
+
+
+register_renderer('dualline', _render_dualline)
+
+
+def _render_glow(ctx):
+    """Neon glow around the letters, filled as the line is sung."""
+    p, w, h, scale = ctx.painter, ctx.w, ctx.h, ctx.scale
+    _draw_plate(ctx)
+    margin = w*.08
+    halo = QRadialGradient(QPointF(w*.5, h*.52), max(w, h)*.6)
+    inner = QColor(ctx.accent); inner.setAlpha(56)
+    halo.setColorAt(0, inner)
+    outer = QColor(ctx.accent); outer.setAlpha(0)
+    halo.setColorAt(1, outer)
+    p.fillRect(QRectF(0, 0, w, h), halo)
+    _draw_cinematic_bars(ctx)
+    draw_fitted(p, QRectF(margin, h*.10, w-2*margin, h*.09), ctx.options['title'],
+                ctx.options['font'], 28*scale, ctx.ink, True, Qt.AlignCenter)
+    if ctx.options['artist']:
+        draw_fitted(p, QRectF(margin, h*.20, w-2*margin, h*.05), ctx.options['artist'],
+                    ctx.options['font'], 18*scale, ctx.accent, False, Qt.AlignCenter)
+    box = QRectF(margin, h*.32, w-2*margin, h*.36)
+    p.save()
+    try:
+        p.setOpacity(ctx.opacity)
+        fill, base, outline = _karaoke_colours(ctx)
+        draw_karaoke_outlined(p, box, ctx.text, ctx.options['font'],
+                              min(100, int(ctx.options['font_size']*1.2))*scale,
+                              fill, base, ctx.fill, outline, max(1.5, 2.5*scale),
+                              QColor(ctx.accent), max(8., 16*scale), True, 2)
+    finally:
+        p.restore()
+    _draw_progress_bar(ctx, QRectF(margin, h*.82, w-2*margin, max(5., 8*scale)))
+    p.fillRect(QRectF(margin, h*.92, w-2*margin, max(1, scale)), QColor(ctx.accent))
+
+
+register_renderer('glow', _render_glow)
+
+
+# ---------------------------------------------------------------- 파형 · 플레이어
+def _render_spectrum(ctx):
+    """Wide mirrored spectrum under the line, drawn from the real audio."""
+    p, w, h, scale = ctx.painter, ctx.w, ctx.h, ctx.scale
+    _draw_plate(ctx)
+    margin = w*.07
+    draw_fitted(p, QRectF(margin, h*.09, w*.62, h*.09), ctx.options['title'],
+                ctx.options['font'], 36*scale, ctx.ink, True, Qt.AlignLeft | Qt.AlignVCenter)
+    if ctx.options['artist']:
+        draw_fitted(p, QRectF(margin, h*.18, w*.62, h*.05), ctx.options['artist'],
+                    ctx.options['font'], 19*scale, ctx.accent, False, Qt.AlignLeft | Qt.AlignVCenter)
+    box = QRectF(margin, h*.27, w-2*margin, h*.28)
+    _draw_lyric_line(ctx, box, Qt.AlignCenter)
+    values = bar_values(ctx.spectrum, ctx.time, 64)
+    draw_bars(p, QRectF(margin, h*.58, w-2*margin, h*.26), ctx.accent, values,
+              ctx.progress, 64, .26, True, 240)
+    _draw_progress_bar(ctx, QRectF(margin, h*.90, w-2*margin, max(4., 6*scale)))
+
+
+register_renderer('spectrum', _render_spectrum)
+
+
+def _draw_record(ctx, art, angle):
+    """A vinyl record with grooves, a lit edge and a coloured label."""
+    p, sc = ctx.painter, ctx.scale
+    accent = QColor(ctx.accent)
+    p.save()
+    p.setPen(Qt.NoPen)
+    shade = QRadialGradient(art.center(), art.width()/2)
+    shade.setColorAt(0, QColor(24, 24, 28))
+    shade.setColorAt(.72, QColor(13, 13, 16))
+    shade.setColorAt(1, QColor(34, 34, 38))
+    p.setBrush(shade); p.drawEllipse(art)
+    p.setBrush(Qt.NoBrush)
+    for fraction in (.96, .88, .80, .72, .64, .56):
+        p.setPen(QPen(QColor(255, 255, 255, 26), max(1., .9*sc)))
+        p.drawEllipse(art.center(), art.width()*fraction/2, art.width()*fraction/2)
+    # Rotating sheen so the record reads as spinning.
+    p.setPen(QPen(QColor(255, 255, 255, 44), max(2., 3*sc)))
+    p.drawArc(art, int(angle*16), int(54*16))
+    p.setPen(QPen(QColor(255, 255, 255, 22), max(1., 1.6*sc)))
+    p.drawArc(art, int((angle+180)*16), int(40*16))
+    # Label and spindle.
+    label = QRectF(0, 0, art.width()*.34, art.width()*.34)
+    label.moveCenter(art.center())
+    p.setPen(Qt.NoPen); p.setBrush(accent); p.drawEllipse(label)
+    p.setBrush(QColor(10, 10, 12)); p.drawEllipse(art.center(), art.width()*.022, art.width()*.022)
+    p.restore()
+
+
+def _render_vinyl(ctx):
+    """A spinning LP with the lyric beside it (below it in portrait)."""
+    p, w, h, scale = ctx.painter, ctx.w, ctx.h, ctx.scale
+    _draw_plate(ctx)
+    angle = (ctx.time or 0)*48 % 360
+    margin = w*.07
+    if w >= h:
+        side = min(h*.60, w*.34)
+        art = QRectF(w*.09, h*.5-side/2, side, side)
+        title_box = QRectF(w*.50, h*.16, w*.44, h*.10)
+        artist_box = QRectF(w*.50, h*.27, w*.44, h*.05)
+        box = QRectF(w*.50, h*.38, w*.44, h*.30)
+        strip = QRectF(w*.50, h*.72, w*.44, h*.07)
+    else:
+        side = min(w*.62, h*.26)
+        art = QRectF(w*.5-side/2, h*.14, side, side)
+        title_box = QRectF(margin, h*.44, w-2*margin, h*.08)
+        artist_box = QRectF(margin, h*.53, w-2*margin, h*.045)
+        box = QRectF(margin, h*.60, w-2*margin, h*.24)
+        strip = QRectF(margin, h*.85, w-2*margin, h*.05)
+    _draw_record(ctx, art, angle)
+    _draw_cinematic_bars(ctx)
+    _draw_header(ctx, title_box, artist_box, Qt.AlignCenter, 34*scale)
+    _draw_lyric_line(ctx, box, Qt.AlignCenter)
+    values = bar_values(ctx.spectrum, ctx.time, 32)
+    draw_bars(p, strip, ctx.accent, values, ctx.progress, 32, .36, False, 170)
+
+
+register_renderer('vinyl', _render_vinyl)
+
+
+def _draw_cassette(ctx, body, angle):
+    """A cassette shell: window, two reels, label strip and screws."""
+    p, sc = ctx.painter, ctx.scale
+    accent = QColor(ctx.accent)
+    p.save()
+    p.setPen(QPen(QColor(0, 0, 0, 60), max(1., 2*sc)))
+    p.setBrush(QColor(255, 255, 255, 216) if ctx.light else QColor(28, 28, 32, 225))
+    p.drawRoundedRect(body, 16*sc, 16*sc)
+    p.setPen(QPen(QColor(0, 0, 0, 40), max(1., 1.2*sc))); p.setBrush(Qt.NoBrush)
+    p.drawRoundedRect(body.adjusted(body.width()*.03, body.height()*.06,
+                                    -body.width()*.03, -body.height()*.06), 10*sc, 10*sc)
+    window = QRectF(body.x()+body.width()*.09, body.y()+body.height()*.36,
+                    body.width()*.82, body.height()*.40)
+    p.setPen(Qt.NoPen); p.setBrush(QColor(0, 0, 0, 46)); p.drawRoundedRect(window, 10*sc, 10*sc)
+    radius = min(window.height()*.40, body.width()*.10)
+    for index, fraction in enumerate((.28, .72)):
+        centre = QPointF(window.x()+window.width()*fraction, window.center().y())
+        p.setBrush(QColor(30, 30, 34)); p.drawEllipse(centre, radius, radius)
+        p.setBrush(QColor(240, 236, 226)); p.drawEllipse(centre, radius*.72, radius*.72)
+        p.setPen(QPen(QColor(120, 112, 100), max(1., 2*sc)))
+        for spoke in range(6):
+            theta = math.radians(angle + spoke*60)
+            p.drawLine(centre, QPointF(centre.x()+math.cos(theta)*radius*.66,
+                                       centre.y()+math.sin(theta)*radius*.66))
+        p.setPen(Qt.NoPen); p.setBrush(QColor(60, 56, 50)); p.drawEllipse(centre, radius*.18, radius*.18)
+    # Label strip along the top of the shell, with the accent rule.
+    label = QRectF(body.x()+body.width()*.09, body.y()+body.height()*.10,
+                   body.width()*.82, body.height()*.20)
+    p.setPen(Qt.NoPen)
+    p.setBrush(QColor(accent)); p.setOpacity(.34); p.drawRoundedRect(label, 6*sc, 6*sc)
+    p.setOpacity(1.0)
+    p.setBrush(accent); p.drawRect(QRectF(label.x(), label.y(), label.width()*.30, max(2., 3*sc)))
+    for sx, sy in ((.06, .06), (.94, .06), (.06, .94), (.94, .94)):
+        p.setBrush(QColor(150, 142, 130))
+        p.drawEllipse(QPointF(body.x()+body.width()*sx, body.y()+body.height()*sy), 3*sc, 3*sc)
+    p.restore()
+
+
+def _render_cassette(ctx):
+    """A cassette label carries the title; the lyric sits on the tape line."""
+    p, w, h, scale = ctx.painter, ctx.w, ctx.h, ctx.scale
+    _draw_plate(ctx)
+    margin = w*.08
+    angle = (ctx.time or 0)*220 % 360
+    if w >= h:
+        body = QRectF(w*.55, h*.14, w*.38, h*.24)
+        title_box = QRectF(margin, h*.16, w*.42, h*.10)
+        artist_box = QRectF(margin, h*.27, w*.42, h*.05)
+        box = QRectF(margin, h*.40, w-2*margin, h*.34)
+        strip_y = h*.79
+    else:
+        body = QRectF(w*.12, h*.10, w*.76, h*.19)
+        title_box = QRectF(margin, h*.33, w-2*margin, h*.08)
+        artist_box = QRectF(margin, h*.42, w-2*margin, h*.04)
+        box = QRectF(margin, h*.50, w-2*margin, h*.28)
+        strip_y = h*.81
+    _draw_cassette(ctx, body, angle)
+    _draw_header(ctx, title_box, artist_box, Qt.AlignLeft | Qt.AlignVCenter, 34*scale)
+    _draw_lyric_line(ctx, box, Qt.AlignLeft | Qt.AlignVCenter)
+    values = bar_values(ctx.spectrum, ctx.time, 40)
+    draw_bars(p, QRectF(margin, strip_y, w-2*margin, h*.06), ctx.accent, values,
+              ctx.progress, 40, .34, False, 190)
+    _draw_progress_bar(ctx, QRectF(margin, h*.90, w-2*margin, max(4., 6*scale)))
+
+
+register_renderer('cassette', _render_cassette)
+
+
+def _render_rings(ctx):
+    """Concentric rings that push out with the music, lyric in the middle."""
+    p, w, h, scale = ctx.painter, ctx.w, ctx.h, ctx.scale
+    _draw_plate(ctx)
+    centre = QPointF(w*.5, h*.50)
+    span = min(w, h)
+    level = 0.0
+    try:
+        values = bar_values(ctx.spectrum, ctx.time, 12)
+        if values:
+            level = sum(values)/len(values)
+    except Exception:
+        level = 0.0
+    p.save()
+    p.setBrush(Qt.NoBrush)
+    for index in range(6):
+        radius = span*(.18 + index*.075) + span*.035*level*math.sin((ctx.time or 0)*1.6 + index)
+        shade = QColor(ctx.accent); shade.setAlpha(max(8, 70 - index*10))
+        p.setPen(QPen(shade, max(1., (3.2-index*.35)*scale)))
+        p.drawEllipse(centre, radius, radius)
+    p.restore()
+    margin = w*.08
+    draw_fitted(p, QRectF(margin, h*.10, w-2*margin, h*.09), ctx.options['title'],
+                ctx.options['font'], 30*scale, ctx.ink, True, Qt.AlignCenter)
+    if ctx.options['artist']:
+        draw_fitted(p, QRectF(margin, h*.20, w-2*margin, h*.05), ctx.options['artist'],
+                    ctx.options['font'], 18*scale, ctx.accent, False, Qt.AlignCenter)
+    _draw_lyric_line(ctx, QRectF(margin, h*.33, w-2*margin, h*.34), Qt.AlignCenter)
+    _draw_progress_bar(ctx, QRectF(margin, h*.84, w-2*margin, max(4., 6*scale)))
+
+
+register_renderer('rings', _render_rings)
+
+
+# ---------------------------------------------------------------- 타이포
+def _render_focus(ctx):
+    """One huge line, the sung part in accent, on a quiet poster field."""
+    p, w, h, scale = ctx.painter, ctx.w, ctx.h, ctx.scale
+    _draw_plate(ctx)
+    # A soft scrim only behind the words, so a photo stays visible everywhere
+    # else while the lyric keeps its contrast.
+    scrim = QLinearGradient(0, h*.22, 0, h*.82)
+    clear = QColor(255, 255, 255, 0) if ctx.light else QColor(0, 0, 0, 0)
+    solid = QColor(255, 255, 255, 105) if ctx.light else QColor(0, 0, 0, 105)
+    scrim.setColorAt(0, clear); scrim.setColorAt(.35, solid)
+    scrim.setColorAt(.65, solid); scrim.setColorAt(1, clear)
+    p.fillRect(QRectF(0, h*.22, w, h*.60), scrim)
+    margin = w*.08
+    p.fillRect(QRectF(margin, h*.10, w*.14, max(3., 4*scale)), QColor(ctx.accent))
+    draw_fitted(p, QRectF(margin, h*.15, w-2*margin, h*.07), ctx.options['title'],
+                ctx.options['font'], 24*scale, ctx.ink, True, Qt.AlignLeft | Qt.AlignVCenter)
+    if ctx.options['artist']:
+        draw_fitted(p, QRectF(margin, h*.23, w-2*margin, h*.04), ctx.options['artist'],
+                    ctx.options['font'], 16*scale, ctx.accent, False, Qt.AlignLeft | Qt.AlignVCenter)
+    box = QRectF(margin, h*.32, w-2*margin, h*.40)
+    p.save()
+    try:
+        p.setOpacity(ctx.opacity)
+        base = QColor(ctx.ink); base.setAlpha(70 if ctx.light else 150)
+        draw_karaoke(p, box, ctx.text, ctx.options['font'],
+                     min(100, int(ctx.options['font_size']*1.7))*scale,
+                     QColor(ctx.accent), base, ctx.fill, True, 2)
+    finally:
+        p.restore()
+    _draw_progress_bar(ctx, QRectF(margin, h*.80, w*.36, max(4., 7*scale)))
+    p.fillRect(QRectF(margin, h*.92, w-2*margin, max(1, scale)), QColor(ctx.accent))
+
+
+register_renderer('focus', _render_focus)

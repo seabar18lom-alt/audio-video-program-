@@ -19,19 +19,24 @@ from array import array
 from pathlib import Path
 from PySide6.QtGui import QImage, QImageReader, QPainter, QColor
 from .project import validate
-from .template_catalog import STYLES, CATALOG, LAYOUT_LABELS
-from .renderers import (FADE_IN_SECONDS, FADE_OUT_SECONDS, LYRIC_ADJACENT, LYRIC_ADJACENT_RATIO,
-                        LYRIC_BASE_ALPHA, LYRIC_CURRENT, RENDERERS, RenderContext, bar_values,
-                        draw_bars, draw_fitted, draw_karaoke, fit_lyric, frame_fill,
-                        karaoke_fraction, register_renderer, renderer_for, transition_alpha)
+from .template_catalog import STYLES, CATALOG, FAMILIES, LAYOUT_LABELS
+from .renderers import (DEFAULT_DIM, DIM_MAX, DIM_MIN, FADE_IN_SECONDS, FADE_OUT_SECONDS,
+                        LYRIC_ADJACENT, LYRIC_ADJACENT_RATIO, LYRIC_BASE_ALPHA, LYRIC_CURRENT,
+                        RENDERERS, SCROLL_SECONDS, RenderContext, bar_values, dim_alpha,
+                        dim_percent, draw_bars, draw_fitted, draw_karaoke, draw_karaoke_outlined,
+                        fit_lyric, frame_fill, karaoke_fraction, register_renderer, renderer_for,
+                        scroll_amount, transition_alpha)
 
 
 TEMPLATES = {key: value['label'] for key, value in CATALOG.items()}
 SIZES = {'가로 HD · 1280×720': (1280, 720), '가로 FHD · 1920×1080': (1920, 1080),
          '세로 쇼츠 · 720×1280': (720, 1280), '세로 FHD · 1080×1920': (1080, 1920),
          '정사각 · 1080×1080': (1080, 1080)}
+# `dim` is the darkness left over the background photo, in percent. 40 % keeps
+# a photo visible instead of the fixed 70~80 % cover the first versions used.
 DEFAULTS = dict(template='ytlyrics', size='가로 HD · 1280×720', title='', artist='',
-                font='Malgun Gothic', font_size=48, background='', encoder='auto')
+                font='Malgun Gothic', font_size=48, background='', dim=DEFAULT_DIM,
+                encoder='auto')
 
 # `auto` keeps a saved project working on a machine without an NVIDIA GPU: the
 # project stores the choice, not the encoder that happened to run last time.
@@ -70,6 +75,10 @@ def settings(value=None):
         raise ValueError('지원하지 않는 영상 템플릿 또는 크기입니다.')
     if isinstance(result['font_size'], bool) or not isinstance(result['font_size'], int) or not 20 <= result['font_size'] <= 100:
         raise ValueError('글자 크기는 20~100이어야 합니다.')
+    # Projects saved before the dim option have no key and read as the default.
+    if isinstance(result['dim'], bool) or not isinstance(result['dim'], int) \
+            or not DIM_MIN <= result['dim'] <= DIM_MAX:
+        raise ValueError(f'배경 어둡기는 {DIM_MIN}~{DIM_MAX} 사이 정수여야 합니다.')
     for key in ('title', 'artist', 'font', 'background'):
         if not isinstance(result[key], str): raise ValueError('영상 설정 형식이 잘못되었습니다.')
     # Projects saved before stage 3 have no 'encoder' key: they read as 'auto'.
@@ -385,13 +394,18 @@ def phase_budget(cues):
 
 
 def render_frame(text, options, picture=None, progress=0.0, adjacent=None, words=None, time=None,
-                 spectrum=None, transition=1.0):
+                 spectrum=None, transition=1.0, upcoming='', scroll=1.0, gap=False, span=None):
     """Draw one frame with the renderer registered for the template's layout.
 
-    The signature and behaviour are the stage 1/2 contract: all 20 templates
-    draw exactly as before. The drawing itself lives in `renderers.py`, so a
-    new look is added by registering one renderer for a new `layout` key in the
-    template catalog, with no change to this function.
+    The signature and behaviour are the stage 1/2 contract: the original 20
+    templates draw exactly as before. The drawing itself lives in `renderers.py`,
+    so a new look is added by registering one renderer for a new `layout` key in
+    the template catalog, with no change to this function.
+
+    `upcoming` carries the next lyric while an instrumental gap is on screen,
+    `scroll` is the 0..1 row slide of a lyric card and `span` the current
+    segment's (start, end) in seconds. All three have neutral defaults, so a
+    still frame drawn without them looks exactly like a settled lyric line.
     """
     options = settings(options)
     w, h = SIZES[options['size']]
@@ -403,7 +417,8 @@ def render_frame(text, options, picture=None, progress=0.0, adjacent=None, words
         context = RenderContext(painter=p, width=w, height=h, options=options, design=design,
                                 picture=picture, text='' if text is None else text,
                                 progress=progress, adjacent=adjacent or ('', ''),
-                                words=words, time=time, spectrum=spectrum, transition=transition)
+                                words=words, time=time, spectrum=spectrum, transition=transition,
+                                upcoming=upcoming or '', scroll=scroll, gap=bool(gap), span=span)
         renderer_for(design['layout'])(context)
     finally: p.end()
     return image
@@ -427,8 +442,15 @@ def frame_bytes(image):
     return bytes(result)
 
 
-def _segment_plan(segments, cues, design):
-    """Per-timeline-segment text, word timings and neighbour lines (fixed per cue)."""
+def segment_plan(segments, cues, design):
+    """Per-timeline-segment text, word timings and neighbour lines (fixed per cue).
+
+    A lyric card also gets `upcoming` for its instrumental gaps: while no line
+    is being sung the next one waits dim in the current slot, so the panel never
+    empties between two lyrics, and `scroll` says whether the line still has to
+    slide in (a line that waited through the gap is already in place).
+    """
+    card = design['layout'] == 'lyricscard'
     plan, cue_index = [], -1
     for position, (start, end, text) in enumerate(segments):
         row = None
@@ -437,9 +459,50 @@ def _segment_plan(segments, cues, design):
             row = cues[cue_index]
         previous = next((segments[j][2] for j in range(position-1, -1, -1) if segments[j][2]), '')
         following = next((segments[j][2] for j in range(position+1, len(segments)) if segments[j][2]), '')
-        plan.append(dict(start=start, end=end, text=text, row=row,
-                         adjacent=(previous, following) if design['layout'] == 'lyricscard' else None))
+        upcoming = ''
+        adjacent = None
+        if card:
+            if text:
+                adjacent = (previous, following)
+            else:
+                # A gap keeps a line on screen: the next one waits dim, and
+                # after the last lyric the line just sung stays instead of
+                # leaving an empty panel. The row that would repeat it is blank.
+                upcoming = following or previous
+                adjacent = ('' if upcoming == previous else previous,
+                            '' if upcoming else following)
+        plan.append(dict(start=start, end=end, text=text, row=row, adjacent=adjacent,
+                         upcoming=upcoming, gap=not text, scroll=True))
+    for before, here in zip(plan, plan[1:]):
+        if before['upcoming'] and before['upcoming'] == here['text'] and here['text']:
+            here['scroll'] = False
     return plan
+
+
+def frame_state(plan, moment):
+    """The plan entry on screen at `moment` seconds."""
+    index = 0
+    for position, item in enumerate(plan):
+        if item['start']/FPS <= moment + 1e-9:
+            index = position
+        else:
+            break
+    return plan[index]
+
+
+def preview_values(item, moment, fades=True):
+    """Portion, opacity and slide for one segment at a moment (live preview).
+
+    Uses the same `transition_alpha` and `scroll_amount` curves as the export,
+    so what the studio shows while the song plays is what the MP4 will hold.
+    """
+    start, end = item['start']/FPS, item['end']/FPS
+    length = max(1e-6, end-start)
+    local = max(0.0, min(length, moment-start))
+    alpha = transition_alpha(local, length-local, length) if (fades and item['text']) else 1.0
+    scroll = scroll_amount((moment-start)/SCROLL_SECONDS) if item.get('scroll', True) else 1.0
+    return dict(portion=max(0.0, min(1.0, local/length)), alpha=alpha,
+                scroll=scroll, span=(start, end))
 
 
 def _encode_attempt(ffmpeg, folder, encoder, width, height, fps, audio, duration, total, plan,
@@ -476,9 +539,11 @@ def _encode_attempt(ffmpeg, folder, encoder, width, height, fps, audio, duration
                 if fades and item['text']:
                     alpha = transition_alpha(moment-start/fps, end/fps-moment, (end-start)/fps)
                 portion = (frame_index-start+.5)/max(1, end-start)
+                slide = scroll_amount((moment-start/fps)/SCROLL_SECONDS) if item.get('scroll', True) else 1.0
                 words = item['row'].get('words') if item['row'] else None
                 image = render_frame(item['text'], options, picture, portion,
-                                     item['adjacent'], words, moment, spectrum, alpha)
+                                     item['adjacent'], words, moment, spectrum, alpha,
+                                     item['upcoming'], slide, item['gap'], (start/fps, end/fps))
                 try:
                     proc.stdin.write(frame_bytes(image))
                 except (BrokenPipeError, OSError, ValueError):
@@ -546,10 +611,12 @@ def export_video(audio, rows, duration, options, destination, cancel=None, progr
     encoders = encoder_plan(options['encoder'], ffmpeg)
     picture = background_image(options['background'])
     design = CATALOG[options['template']]
-    fades = design['style'] == 'fade' or design['layout'] == 'lyricscard'
+    # Only the quiet subtitle family cross-fades; a card keeps its lines on
+    # screen and slides them instead, so the lyric never blanks out.
+    fades = design['style'] == 'fade'
     width, height = SIZES[options['size']]
     total = max(1, int(round(duration*fps)))
-    plan = _segment_plan(segments, cues, design)
+    plan = segment_plan(segments, cues, design)
     if cancel.is_set(): raise Cancelled()
     # Progress never goes backwards, even when a GPU attempt is retried on the CPU.
     reported = [-1]

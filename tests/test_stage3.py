@@ -324,9 +324,10 @@ class RendererRegistry(unittest.TestCase):
         video.TEMPLATES[key] = '테스트 연출'
         return key
 
-    def test_render_frame_signature_is_unchanged(self):
+    def test_render_frame_signature_still_accepts_every_older_call(self):
         parameters = inspect.signature(video.render_frame).parameters
-        self.assertEqual(list(parameters),
+        # The v0.8 stage 1/2 positional contract, unchanged and in order.
+        self.assertEqual(list(parameters)[:9],
                          ['text', 'options', 'picture', 'progress', 'adjacent', 'words', 'time',
                           'spectrum', 'transition'])
         self.assertIsNone(parameters['picture'].default)
@@ -336,10 +337,14 @@ class RendererRegistry(unittest.TestCase):
         self.assertIsNone(parameters['time'].default)
         self.assertIsNone(parameters['spectrum'].default)
         self.assertEqual(parameters['transition'].default, 1.0)
+        # Continuity extras are optional, so a stage 1 caller still draws the
+        # same settled frame without knowing about gaps or the card slide.
+        for name in ('upcoming', 'scroll', 'gap'):
+            self.assertIsNotNone(parameters[name].default, name)
+        self.assertIsNone(parameters['span'].default)
 
     def test_every_catalog_layout_has_a_renderer(self):
         layouts = {design['layout'] for design in video.CATALOG.values()}
-        self.assertEqual(len(video.CATALOG), 20)
         self.assertTrue(layouts <= set(renderers.RENDERERS), set(layouts) - set(renderers.RENDERERS))
         for layout in layouts:
             self.assertTrue(callable(renderers.renderer_for(layout)))

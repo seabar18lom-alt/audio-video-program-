@@ -1,44 +1,90 @@
-"""Three design families, each containing six distinct compositions."""
+"""Template families: karaoke, lyric card, visualizer, subtitle and typography.
+
+The catalog is grouped in families so the studio can show one clean list per
+kind instead of one mixed list: every 노래방 template fills the lyric letters
+themselves, every 가사카드 template puts the lyric beside artwork, every 파형
+template reacts to the music, 기본 자막 stays quiet and 타이포 shouts.
+
+The five families are also what the style row in the video studio shows, in
+this order. Keys never change, so a project saved with an older version keeps
+its exact template; only new keys are ever added.
+"""
 STYLES = {
-    'fade': ('한 줄 강조 · 페이드', '한 줄씩 읽기 편한 자막'),
-    'karaoke': ('노래방 바', '구간 진행률 표시 · 줄 단위'),
-    'visualizer': ('파형 · 플레이어', '곡 정보와 장식형 파형'),
-    'motion': ('큰 글자 · 타이포', '큰 가사 중심의 연출'),
+    'karaoke': ('노래방', '노래에 맞춰 글자 색이 채워짐'),
+    'lyriccard': ('가사카드', '유튜브형 · 이전·현재·다음 가사'),
+    'visualizer': ('파형 · 플레이어', '음악에 반응하는 비주얼'),
+    'fade': ('기본 자막', '한 줄씩 읽기 편한 자막'),
+    'motion': ('타이포', '큰 글자 중심의 연출'),
 }
 
-# The original 18 identifiers remain valid for saved v0.4 projects.
+# Every identifier below stays valid for saved projects (v0.4 and later).
 STYLE_MAP = {
-    'midnight':'fade','paper':'fade','editorial':'fade','spotlight':'fade','cinema':'fade',
-    'neon':'karaoke','nightline':'karaoke','mint':'karaoke','filmframe':'karaoke',
-    'vinyl':'visualizer','gallery':'visualizer','cover':'visualizer','ocean':'visualizer',
-    'ytlyrics':'karaoke','ytsoft':'fade',
-    'ember':'motion','rose':'motion','letter':'motion','premiere':'motion','credits':'motion',
+    'midnight': 'fade', 'paper': 'fade', 'editorial': 'fade', 'spotlight': 'fade', 'cinema': 'fade',
+    'neon': 'karaoke', 'nightline': 'karaoke', 'mint': 'karaoke', 'filmframe': 'karaoke',
+    'noraebang': 'karaoke', 'singalong': 'karaoke', 'glow': 'karaoke',
+    'vinyl': 'visualizer', 'gallery': 'visualizer', 'cover': 'visualizer', 'ocean': 'visualizer',
+    'spectrum': 'visualizer', 'vinylspin': 'visualizer', 'cassette': 'visualizer', 'rings': 'visualizer',
+    'ytlyrics': 'lyriccard', 'ytsoft': 'lyriccard', 'ytcinema': 'lyriccard',
+    'ember': 'motion', 'rose': 'motion', 'letter': 'motion', 'premiere': 'motion', 'credits': 'motion',
+    'focus': 'motion',
+    'subbar': 'fade',
 }
 
-# key, label, family, layout, background, gradient, ink, accent
+# key, label, palette, layout, background, gradient, ink, accent
 ENTRIES = [
-    ('midnight','미드나이트','dark','center','#101723','#20374a','#f4f5f8','#55d6bf'),
-    ('neon','네온 프레임','dark','frame','#180e30','#342059','#f8f2ff','#be92ff'),
-    ('ocean','딥 오션','dark','left','#061e2b','#123f52','#ebfaff','#54cde1'),
-    ('vinyl','바이닐','dark','split','#16181b','#303139','#faf4e8','#dfae69'),
-    ('ember','엠버 포스터','dark','poster','#251310','#503029','#fff3e9','#f69c76'),
-    ('nightline','나이트 라인','dark','bottom','#101828','#26344f','#edf4ff','#91baff'),
-    ('paper','페이퍼','light','center','#f1eadf','#f7f3eb','#242c35','#a9633b'),
-    ('editorial','에디토리얼','light','left','#f5f3ed','#ffffff','#243044','#527298'),
-    ('mint','민트 프레임','light','frame','#e8f1e9','#f5faf4','#24483c','#5c917c'),
-    ('rose','로즈 포스터','light','poster','#f5e8e7','#fff7f3','#633d42','#b87982'),
-    ('gallery','갤러리','light','split','#e8ecf1','#f9fafb','#23364a','#6d89aa'),
-    ('letter','레터','light','bottom','#f5efdf','#fffdf5','#4f462f','#ae9559'),
-    ('cinema','시네마 자막','cinematic','bottom','#101723','#20374a','#f4f5f8','#55d6bf'),
-    ('filmframe','필름 프레임','cinematic','frame','#171a1a','#353d39','#fff9df','#d1bf80'),
-    ('spotlight','스포트라이트','cinematic','center','#17121c','#493747','#fff6ff','#d0a2c5'),
-    ('cover','앨범 커버','cinematic','split','#151e29','#31485d','#f0f6ff','#88badb'),
-    ('premiere','프리미어','cinematic','poster','#211713','#513f30','#fff4df','#dfb979'),
-    ('credits','엔딩 크레딧','cinematic','left','#171717','#343434','#f3f1ee','#b9b5ae'),
-    ('ytlyrics','유튜브 원형 아트 · 가사 강조','karaoke','lyricscard','#15101b','#32202c','#ffffff','#a4436c'),
-    ('ytsoft','유튜브 앨범아트 · 부드러운 가사','fade','lyricscard','#101c2a','#28425a','#ffffff','#4278ba'),
+    # ---------------------------------------------------------------- 기본 자막
+    ('midnight', '미드나이트', 'dark', 'center', '#101723', '#20374a', '#f4f5f8', '#55d6bf'),
+    ('paper', '페이퍼', 'light', 'center', '#f1eadf', '#f7f3eb', '#242c35', '#a9633b'),
+    ('editorial', '에디토리얼', 'light', 'left', '#f5f3ed', '#ffffff', '#243044', '#527298'),
+    ('spotlight', '스포트라이트', 'cinematic', 'center', '#17121c', '#493747', '#fff6ff', '#d0a2c5'),
+    ('cinema', '시네마 자막', 'cinematic', 'bottom', '#101723', '#20374a', '#f4f5f8', '#55d6bf'),
+    ('subbar', '시네마 자막 바', 'cinematic', 'bottom', '#0d1117', '#1c2836', '#f6f9ff', '#8fd3ff'),
+    # ---------------------------------------------------------------- 노래방
+    ('neon', '네온 프레임', 'dark', 'frame', '#180e30', '#342059', '#f8f2ff', '#be92ff'),
+    ('nightline', '나이트 라인', 'dark', 'bottom', '#101828', '#26344f', '#edf4ff', '#91baff'),
+    ('mint', '민트 프레임', 'light', 'frame', '#e8f1e9', '#f5faf4', '#24483c', '#5c917c'),
+    ('filmframe', '필름 프레임', 'cinematic', 'frame', '#171a1a', '#353d39', '#fff9df', '#d1bf80'),
+    ('noraebang', '정통 노래방', 'dark', 'karaoke', '#141024', '#2b1f57', '#ffffff', '#ffd75e'),
+    ('singalong', '싱얼롱 듀얼라인', 'dark', 'dualline', '#0e1a2b', '#1f3a5f', '#f4f9ff', '#62e0c0'),
+    ('glow', '네온 글로우', 'dark', 'glow', '#0a0f1a', '#16243a', '#ffffff', '#7cc4ff'),
+    # ---------------------------------------------------------------- 가사카드
+    ('ytlyrics', '유튜브 원형 아트 · 가사 강조', 'dark', 'lyricscard', '#15101b', '#32202c', '#ffffff', '#a4436c'),
+    ('ytsoft', '유튜브 앨범아트 · 부드러운 가사', 'dark', 'lyricscard', '#101c2a', '#28425a', '#ffffff', '#4278ba'),
+    ('ytcinema', '유튜브 시네마 카드', 'cinematic', 'lyricscard', '#12100e', '#2b211a', '#ffffff', '#e2b46a'),
+    # ---------------------------------------------------------------- 파형 · 플레이어
+    ('vinyl', '바이닐', 'dark', 'split', '#16181b', '#303139', '#faf4e8', '#dfae69'),
+    ('gallery', '갤러리', 'light', 'split', '#e8ecf1', '#f9fafb', '#23364a', '#6d89aa'),
+    ('cover', '앨범 커버', 'cinematic', 'split', '#151e29', '#31485d', '#f0f6ff', '#88badb'),
+    ('ocean', '딥 오션', 'dark', 'left', '#061e2b', '#123f52', '#ebfaff', '#54cde1'),
+    ('spectrum', '스펙트럼 라인', 'dark', 'spectrum', '#070c14', '#122033', '#f2f7ff', '#46e0b0'),
+    ('vinylspin', 'LP 턴테이블', 'cinematic', 'vinyl', '#14110d', '#322a20', '#fdf6e7', '#e6c079'),
+    ('cassette', '카세트 테이프', 'light', 'cassette', '#eae6dc', '#f7f4ec', '#2a2620', '#c96a3f'),
+    ('rings', '사운드 링', 'dark', 'rings', '#0a0d16', '#1a2138', '#eef3ff', '#8fa8ff'),
+    # ---------------------------------------------------------------- 타이포
+    ('ember', '엠버 포스터', 'dark', 'poster', '#251310', '#503029', '#fff3e9', '#f69c76'),
+    ('rose', '로즈 포스터', 'light', 'poster', '#f5e8e7', '#fff7f3', '#633d42', '#b87982'),
+    ('letter', '레터', 'light', 'bottom', '#f5efdf', '#fffdf5', '#4f462f', '#ae9559'),
+    ('premiere', '프리미어', 'cinematic', 'poster', '#211713', '#513f30', '#fff4df', '#dfb979'),
+    ('credits', '엔딩 크레딧', 'cinematic', 'left', '#171717', '#343434', '#f3f1ee', '#b9b5ae'),
+    ('focus', '포커스 타이포', 'dark', 'focus', '#101013', '#26262d', '#ffffff', '#ff8a5c'),
 ]
-CATALOG = {key: dict(label=label, style=STYLE_MAP[key], palette=style, layout=layout, background=bg, gradient=gradient, ink=ink, accent=accent)
-           for key,label,style,layout,bg,gradient,ink,accent in ENTRIES}
-LAYOUT_LABELS = {'center':'중앙에 집중하는 가사', 'frame':'테두리 안에 담은 가사', 'left':'왼쪽 정렬의 여백',
-                 'lyricscard':'원형 앨범아트, 배경, 이전·현재·다음 가사, 강조 배경', 'split':'아트 영역과 가사 분할', 'poster':'큰 제목의 포스터 구성', 'bottom':'하단에 배치한 가사'}
+
+CATALOG = {key: dict(label=label, style=STYLE_MAP[key], palette=palette, layout=layout,
+                     background=bg, gradient=gradient, ink=ink, accent=accent)
+           for key, label, palette, layout, bg, gradient, ink, accent in ENTRIES}
+
+# Catalog order is the display order inside each family.
+FAMILIES = {family: tuple(key for key, entry in CATALOG.items() if entry['style'] == family)
+            for family in STYLES}
+
+LAYOUT_LABELS = {
+    'center': '중앙에 집중하는 가사', 'frame': '테두리 안에 담은 가사', 'left': '왼쪽 정렬의 여백',
+    'lyricscard': '앨범아트, 배경, 이전·현재·다음 가사, 강조 배경',
+    'split': '아트 영역과 가사 분할', 'poster': '큰 제목의 포스터 구성', 'bottom': '하단에 배치한 가사',
+    'karaoke': '큼직한 글자, 외곽선, 노래에 맞춰 채워지는 색',
+    'dualline': '현재 줄을 채우고 다음 줄을 미리 보여주는 구성',
+    'glow': '글자 주변 광채와 채워지는 색',
+    'spectrum': '좌우 대칭 스펙트럼과 가사', 'vinyl': '돌아가는 LP와 가사',
+    'cassette': '카세트 테이프 라벨과 가사', 'rings': '음악에 맞춰 퍼지는 동심원과 가사',
+    'focus': '큰 타이포와 강조 색',
+}

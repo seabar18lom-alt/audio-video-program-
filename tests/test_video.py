@@ -96,19 +96,35 @@ class VideoTests(unittest.TestCase):
         self.assertEqual(video_stream['codec_name'],'h264')
         self.assertTrue(any(s['codec_name']=='aac' for s in data['streams']))
         self.assertAlmostEqual(float(data['format']['duration']),3,delta=.08)
-        # Verify actual encoded imagery, including blank instrumental gaps.
-        candidates = ['', self.rows[0]['text'], self.rows[1]['text']]
-        expected = []
-        for text in candidates:
-            frame = video.render_frame(text,self.options).convertToFormat(QImage.Format_RGB32)
-            expected.append(bytes(frame.constBits()))
-        for when, index in [(.2,0),(.7,1),(1.2,0),(1.8,2),(2.8,0)]:
+        # Verify actual encoded imagery. The card keeps a line on screen through
+        # an instrumental gap: the next line waits dim there instead of blanking.
+        def scan(image, predicate, area):
+            image = image.convertToFormat(QImage.Format_RGB32)
+            found = []
+            for y in range(area[1], area[3], 2):
+                for x in range(area[0], area[2], 2):
+                    rgb = image.pixel(x, y)
+                    if predicate(((rgb >> 16) & 255, (rgb >> 8) & 255, rgb & 255)):
+                        found.append((x, y))
+            return found
+
+        def near(colour, target, tolerance=10):
+            return all(abs(a-b) <= tolerance for a, b in zip(colour, target))
+
+        band = (600, 300, 1200, 470)          # the current-line slot of the card
+        grey = lambda image: len(scan(image, lambda c: near(c, (158, 166, 178), 16), band))
+        white = lambda image: len(scan(image, lambda c: near(c, (255, 255, 255), 12), band))
+        seen = {}
+        for when in (.2, .7, 1.2, 1.8, 2.8):
             png = self.folder/f'check{when}.png'
             subprocess.run(['ffmpeg','-v','error','-y','-ss',str(when),'-i',str(output),'-frames:v','1',str(png)],check=True,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
-            decoded = QImage(str(png)).convertToFormat(QImage.Format_RGB32)
-            actual = bytes(decoded.constBits())
-            scores = [sum(abs(a-b) for a,b in zip(actual[::37],candidate[::37])) for candidate in expected]
-            self.assertEqual(scores.index(min(scores)), index, (when,scores))
+            seen[when] = QImage(str(png))
+        # Sung lines are crisp white; a gap previews the coming line in grey.
+        self.assertGreater(white(seen[.7]), 40, 'first line should be crisp while sung')
+        self.assertGreater(white(seen[1.8]), 40, 'second line should be crisp while sung')
+        self.assertGreater(grey(seen[.2]), 30, 'the first line waits dim before it starts')
+        self.assertGreater(grey(seen[1.2]), 30, 'the next line stays on screen through the gap')
+        self.assertLess(white(seen[1.2]), 20, 'the gap must not show an unsung line as crisp white')
 
     @unittest.skipUnless(shutil.which('ffmpeg'), 'FFmpeg required')
     def test_cancellation_preserves_existing_output(self):

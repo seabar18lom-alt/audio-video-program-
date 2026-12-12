@@ -4,7 +4,7 @@ import threading
 import time
 from pathlib import Path
 from PySide6.QtCore import Qt, QThread, Signal, QTimer, QSize, QUrl
-from PySide6.QtGui import QPixmap, QFont, QIcon
+from PySide6.QtGui import QPixmap, QFont, QIcon, QImage, QPainter, QColor
 from PySide6.QtMultimedia import QMediaPlayer, QAudioOutput
 from PySide6.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QFormLayout, QWidget,
     QLabel, QPushButton, QComboBox, QLineEdit, QSpinBox, QFontComboBox, QFileDialog,
@@ -76,6 +76,7 @@ class VideoDialog(QDialog):
         self.spectrum = None
         self.spectrum_worker = None
         self.spectrum_error = ''
+        self.playback_plan_cache = None
         self.playing = False
         self.position_seconds = 0.0
         self.clock_origin = time.monotonic()
@@ -157,6 +158,15 @@ class VideoDialog(QDialog):
         bg_layout.addWidget(self.background, 1)
         choose = QPushButton('사진 선택'); choose.clicked.connect(self.choose_background); bg_layout.addWidget(choose)
         clear = QPushButton('지우기'); clear.clicked.connect(lambda: self.background.setText('')); bg_layout.addWidget(clear)
+        # Background darkness: the photo stays visible at the default 40 %.
+        self.dim = QSlider(Qt.Horizontal); self.dim.setRange(video.DIM_MIN, video.DIM_MAX)
+        self.dim.setSingleStep(5); self.dim.setPageStep(10); self.dim.setValue(self.options['dim'])
+        self.dim.setToolTip('배경 사진 위에 덮는 어두운 정도입니다. 0%는 사진 그대로, 90%는 거의 검게 나옵니다.')
+        self.dim_value = QLabel(f'{self.options["dim"]}%')
+        self.dim_value.setMinimumWidth(42); self.dim_value.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        dim_row = QWidget(); dim_layout = QHBoxLayout(dim_row); dim_layout.setContentsMargins(0,0,0,0)
+        dim_layout.addWidget(self.dim, 1); dim_layout.addWidget(self.dim_value)
+        dim_row.setToolTip('사진이 너무 어두우면 왼쪽으로, 너무 밝으면 오른쪽으로 옮기세요.')
         self.cue = QComboBox(); self.cue.addItem('간주 / 가사 없는 구간', '')
         for i, row in enumerate(rows): self.cue.addItem(f'{i+1}. {row["text"].replace(chr(10), " ")[:55]}', row['text'])
         if rows: self.cue.setCurrentIndex(1)
@@ -170,7 +180,8 @@ class VideoDialog(QDialog):
         self.size.setMaximumWidth(270)
         form.addWidget(QLabel('인코더'),2,2); form.addWidget(self.encoder,2,3)
         form.addWidget(QLabel('배경 사진'),3,0); form.addWidget(bg,3,1,1,3)
-        form.addWidget(QLabel('미리 볼 줄'),4,0); form.addWidget(self.cue,4,1,1,3)
+        form.addWidget(QLabel('배경 어둡기'),4,0); form.addWidget(dim_row,4,1,1,3)
+        form.addWidget(QLabel('미리 볼 줄'),5,0); form.addWidget(self.cue,5,1,1,3)
         form.setColumnStretch(1,1); form.setColumnStretch(3,1)
         controls_scroll = QScrollArea(); controls_scroll.setWidgetResizable(True); controls_scroll.setFrameShape(QScrollArea.NoFrame)
         controls_scroll.setWidget(self.form_widget); controls_scroll.setMinimumHeight(190); controls_scroll.setMaximumHeight(245)
@@ -207,6 +218,7 @@ class VideoDialog(QDialog):
         for widget in (self.size, self.cue): widget.currentIndexChanged.connect(self.schedule)
         for widget in (self.title, self.artist, self.background): widget.textChanged.connect(self.schedule)
         self.font.currentFontChanged.connect(self.schedule); self.font_size.valueChanged.connect(self.schedule)
+        self.dim.valueChanged.connect(self.dim_changed)
         self.encoder.currentIndexChanged.connect(self.encoder_changed)
         self.populate_gallery()
         QTimer.singleShot(0, self.update_preview)
@@ -256,8 +268,23 @@ class VideoDialog(QDialog):
         return previous, following
 
     def frame_at(self, moment, options=None):
-        """The frame the MP4 would show at `moment` seconds."""
+        """The frame the MP4 would show at `moment` seconds.
+
+        The timeline, the gap handling and the slide all come from `video`, so
+        the live preview shows the same continue-through-the-gap picture the
+        export writes, not an approximation of it.
+        """
         options = options or self.read_options()
+        design = video.CATALOG[options['template']]
+        plan = self.playback_plan(design)
+        if plan is not None:
+            item = video.frame_state(plan, moment)
+            values = video.preview_values(item, moment, fades=design['style'] == 'fade')
+            words = item['row'].get('words') if item['row'] else None
+            return video.render_frame(item['text'], options, self.picture, values['portion'],
+                                      item['adjacent'], words, moment, self.spectrum, values['alpha'],
+                                      item['upcoming'], values['scroll'], item['gap'], values['span'])
+        # Untimed draft rows: preview the chosen line without a timeline.
         index = self.active_row(moment)
         text, words, adjacent, portion, alpha = '', None, ('', ''), 0.0, 1.0
         if index is not None:
@@ -267,13 +294,32 @@ class VideoDialog(QDialog):
                 text = row['text']; words = row.get('words')
                 portion = max(0.0, min(1.0, (moment-start)/max(1e-6, end-start)))
                 adjacent = self.neighbours(index)
-                design = video.CATALOG[options['template']]
-                if design['style'] == 'fade' or design['layout'] == 'lyricscard':
+                if design['style'] == 'fade':
                     alpha = video.transition_alpha(moment-start, end-moment, end-start)
             else:
                 adjacent = self.neighbours(index)
         return video.render_frame(text, options, self.picture, portion, adjacent, words, moment,
                                   self.spectrum, alpha)
+
+    def playback_plan(self, design=None):
+        """The export's segment plan, or None while the rows have no usable times.
+
+        Cached per card/non-card layout because only a lyric card carries the
+        gap preview and the scroll flag; the rows and duration fix the rest.
+        """
+        design = design or video.CATALOG[self.options['template']]
+        card = design['layout'] == 'lyricscard'
+        cached = self.playback_plan_cache
+        if cached is not None and cached[0] == card:
+            return cached[1]
+        try:
+            cues = [row for row in self.rows if row['text'].strip()]
+            segments = video.timeline(self.rows, float(self.duration or 0))
+            plan = video.segment_plan(segments, cues, design)
+        except (ValueError, TypeError):
+            return None
+        self.playback_plan_cache = (card, plan)
+        return plan
 
     def show_frame(self, image):
         self.preview.setPixmap(QPixmap.fromImage(image).scaled(
@@ -454,7 +500,15 @@ class VideoDialog(QDialog):
                 sample = video.settings(dict(template=key,title='나의 음악 이야기',artist='ARTIST NAME'))
                 # A partly sung line shows the karaoke highlight in the card preview.
                 frame = video.render_frame('우리의 이야기가\n노래가 되는 순간',sample,None,.55)
-                pixmap = QPixmap.fromImage(frame).scaled(184,112,Qt.KeepAspectRatio,Qt.SmoothTransformation)
+                # One card size for every ratio: the 16:9 frame sits on the
+                # template's own background instead of a black strip.
+                card = QImage(184, 112, QImage.Format_RGB32)
+                card.fill(QColor(design['background']))
+                painter = QPainter(card)
+                scaled = frame.scaled(184, 112, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+                painter.drawImage(int((184-scaled.width())/2), int((112-scaled.height())/2), scaled)
+                painter.end()
+                pixmap = QPixmap.fromImage(card)
                 icon = QIcon(pixmap)
                 icon.addPixmap(pixmap,QIcon.Selected,QIcon.Off)
                 icon.addPixmap(pixmap,QIcon.Active,QIcon.Off)
@@ -475,7 +529,11 @@ class VideoDialog(QDialog):
         return video.settings(dict(template=self.template.currentData(), size=self.size.currentText(),
             title=self.title.text(), artist=self.artist.text(), font=self.font.currentFont().family(),
             font_size=self.font_size.value(), background=self.background.text(),
-            encoder=self.encoder.currentData()))
+            dim=self.dim.value(), encoder=self.encoder.currentData()))
+
+    def dim_changed(self, value):
+        self.dim_value.setText(f'{int(value)}%')
+        self.schedule()
 
     def encoder_changed(self, *_):
         """Explain the choice: NVENC needs both an FFmpeg build and a live GPU."""
