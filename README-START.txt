@@ -1,15 +1,19 @@
-Lyrics Sync Maker - integrated edition
+가사 싱크 메이커 - 원클릭 설치판
 
-1. Extract this ZIP once to a folder and leave the folder there.
-2. Double-click: setup_and_run.bat  (or 처음 설치 및 실행.bat - same thing)
-   Installs UI once and offers optional AI dependencies once. AI may download large files.
-3. On every later start, double-click run.bat (no installation again).
-4. Select the new Karaoke template: 유튜브 원형 아트 · 가사 강조
-   Supply a background/cover image, title and artist.
-5. MP4 requires FFmpeg installed on PATH, or ffmpeg.exe in the app folder.
-6. Automatic alignment needs optional AI dependencies and potentially a model download on first use.
+1. ZIP을 한 폴더에 한 번 풀고, 그 폴더를 그대로 두세요.
+2. setup_and_run.bat 을 더블클릭하세요. (처음 설치 및 실행.bat 도 같은 동작입니다.)
+   - Python 3.11이 없으면 winget으로 자동 설치를 시도하고, 이어서 .venv를 만듭니다.
+   - FFmpeg가 없으면 winget으로 자동 설치를 시도하고 ffmpeg\bin 폴더에 넣습니다.
+   - .venv 생성 -> UI 설치 -> AI 설치 여부 선택(Y/N) -> 앱 실행까지 한 번에 됩니다.
+3. 다음부터는 run.bat 만 더블클릭하세요. 실행할 때 새 버전을 조용히 확인해 자동 업데이트합니다.
+   - 업데이트를 건너뛰려면: run.bat --no-update
+   - 수동으로 업데이트하려면: update.bat
+4. .venv, 프로젝트 파일, 이미지·영상 결과물은 업데이트해도 지워지지 않습니다.
 
-WARNING: this package is Python source, not a stand-alone exe. It requires Python 3.11.
-The line highlight is timed by lyric line, NOT precisely by sung syllable.
-Motion and waveform styles use approximate/decorative animation, not full frequency analysis.
-Keep saved projects and image files in place; do not delete the original project folder.
+새 기능: 영상 설정에서 색 조합(13종), 포인트 색, 제목 크기를 고를 수 있습니다.
+배경 사진과 제목·가수를 넣고 MP4로 내보내세요.
+
+WARNING: 이 패키지는 단독 실행 exe가 아니라 Python 소스입니다. Python 3.11이 필요합니다.
+가사 강조는 줄 단위로 맞춰지며, 노래의 음절 단위로 정확히 맞지는 않습니다.
+모션과 파형은 대략적인 장식 애니메이션이며 전체 주파수 분석은 아닙니다.
+저장한 프로젝트와 이미지 파일은 원본 폴더에 그대로 두세요.

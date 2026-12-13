@@ -353,3 +353,50 @@ QT_QPA_PLATFORM=offscreen /workspace/.venv-test/bin/python -m unittest discover 
   줄어듭니다(가사카드·스펙트럼처럼 아래 공간이 좁은 레이아웃). 숫자상 한계는 테스트로 확인했지만,
   어느 값이 보기 좋은지는 취향이라 사용자가 정해야 합니다.
 - 장편(3분 이상) 곡 전체를 FHD로 내보내는 시간·용량(무음 WAV·10초로 측정).
+
+# 원클릭 설치 · 자동 업데이트 검증 기록
+
+검증일: 2026-12-13. Linux 컨테이너 / Python 3.12 / PySide6 6.12.1(offscreen, 로컬에 푼 Qt 라이브러리) / FFmpeg·ffprobe.
+업데이터는 Python 3.11에서도 돌도록 표준 라이브러리만 사용하지만, 이 컨테이너에는 3.11이 없어 3.12로 실행했습니다.
+
+## 실행 결과
+
+- `python -m pytest tests/test_updater.py -q`: **13 passed, 12 subtests passed**.
+- `python -m pytest tests -q`: **178 passed, 1 failed, 517 subtests passed**.
+  - 실패 1개는 기존 환경 문제인 `test_v02.Editor.test_waveform_decode_and_seek`입니다(`Failed to initialize QMediaPlayer "Not available"`). 이번 변경과 무관하며 Windows에서는 통과하던 테스트입니다.
+- `python -m py_compile updater.py main.py diagnose.py lyricsync/*.py tests/*.py`: 통과.
+- 모든 `.bat` 9개: ASCII, CRLF, 첫 줄 `@echo off` 정적 검사 통과.
+- 실제 GitHub API·ZIP으로 임시 폴더에서 끝까지 업데이트 1회 성공(0f5e06d9, `README.md`만 최신 GitHub 내용으로 교체, `updater.py`/`update.bat`은 ZIP에 없어 그대로 남음). 사용자 파일 보존은 단위 테스트로 확인했습니다.
+
+## 요구된 테스트 표
+
+| 구분 | 테스트 | 확인한 것 | 결과 |
+|---|---|---|---|
+| 정상 1 | `test_normal_update_replaces_code_and_keeps_user_files` | 새 SHA 감지 → `main.py`·`lyricsync/*.py`·`README.md` 교체, 새 모듈 추가. `.venv`의 `python.exe`, `song.json`, `output/render.mp4`, `projects/*.lrc`, 사용자 `projects/notes.bat`은 바이트 그대로. `.app_version` SHA 갱신. pip 미실행 | 통과 |
+| 정상 2 | `test_requirements_change_installs_only_changed_file` | `requirements-ui.txt`만 바뀐 ZIP → `_run_pip`이 `requirements-ui.txt`로 1회만 호출. AI는 미설치 상태라 `requirements-ai.txt`가 바뀌어도 호출 안 함. 두 파일의 새 해시가 `.app_version`에 기록됨 | 통과 |
+| 예외 1 | `test_offline_and_rate_limited_keep_current_version` | (a) 닫힌 포트(오프라인) (b) GitHub 403 (c) API 지연 1.5초 + 0.2초 타임아웃 — 세 경우 모두 반환 0, `main.py`와 SHA 그대로, 예외 없음 | 통과 |
+| 예외 2 | `test_corrupt_zip_leaves_everything_untouched` | `PK\x03\x04`로 시작하는 가짜 ZIP → 코드·버전 무변경, `*.new`·`.~*` 임시 파일 없음, pip 미실행 | 통과 |
+| 예외 3 | `test_all_batch_files_are_ascii_and_crlf` | 루트의 모든 `.bat`(한글 파일명 포함 9개)이 순수 ASCII, CRLF만 사용(홑 LF/홑 CR 없음), `@echo off`로 시작 | 통과 |
+
+## 추가로 넣은 검사 (같은 파일)
+
+| 테스트 | 확인한 것 | 결과 |
+|---|---|---|
+| `test_ai_requirements_install_only_when_ai_was_opted_in` | `.venv/ai-installed.ok`가 있을 때만 `requirements-ai.txt` pip 실행 | 통과 |
+| `test_record_keeps_the_existing_sha_and_stores_hashes` | `--record`가 설치된 SHA는 건드리지 않고 requirements 해시만 기록(ZIP이 최신 커밋보다 오래돼도 첫 업데이트를 건너뛰지 않음) | 통과 |
+| `test_first_update_without_version_file_installs_ui_requirements` | `.app_version`이 없는 기존 설치의 첫 업데이트는 UI requirements를 한 번 설치(기준선 없음) | 통과 |
+| `test_unsafe_zip_path_is_rejected` | ZIP 안의 `../evil.txt`를 거부하고 앱 폴더 밖에 파일을 만들지 않음 | 통과 |
+| `test_locked_code_file_rolls_back_whole_update` | `main.py` 쓰기가 `PermissionError` → 이미 바꾼 `lyricsync/__init__.py` 복원, 새 파일 제거, SHA 유지 | 통과 |
+| `test_locked_batch_is_saved_as_new_for_next_update` | `run.bat` 잠금 → `run.bat`은 그대로, `run.bat.new` 저장, 코드 업데이트와 SHA 기록은 완료 | 통과 |
+| `test_pending_batch_is_applied_by_a_later_run` | 다음 실행에서 `run.bat.new`가 `run.bat`으로 적용되고 `.new`가 사라짐 | 통과 |
+| `test_one_click_entry_points_exist` | `setup_and_run.bat`에 Python 3.11·FFmpeg winget 명령과 `updater.py --record`, `run.bat`에 `--quick`·`--skip-bat run.bat`, `update.bat`에 업데이터 호출, 래퍼가 `setup_and_run.bat` 호출 | 통과 |
+
+네트워크는 `127.0.0.1`의 `ThreadingHTTPServer`가 GitHub API·ZIP 응답을 대신했고, `pip`는 `updater._run_pip`을 모킹해 실제 설치를 하지 않았습니다.
+
+## 미검증 범위
+
+- 실제 Windows 11 `cmd.exe`(cp949 콘솔)에서의 더블클릭 실행. 정적 검사만 했습니다.
+- 실제 `winget install`(Python 3.11, Gyan.FFmpeg)과 설치 후 경로 탐색·`ffmpeg\bin` 복사.
+- Windows에서 실행 중인 `.bat`의 `os.replace` 잠금 동작. 잠기면 `.new`로 남기는 경로를 코드로만 확인했습니다.
+- 관리자 권한이 필요한 환경, 공백·한글 경로에서의 실제 실행.
+- 첫 실행 시 PySide6 다운로드 시간, AI 패키지 대용량 다운로드.

@@ -32,3 +32,10 @@ desktop.ini
 # 실행 중 만들어지는 파일
 *.log
 progress.txt
+
+# 자동 업데이터 상태 (사용자 PC에만 있음)
+.app_version
+.app_version.tmp
+*.bat.new
+update.log
+.update_backup_*/

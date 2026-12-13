@@ -11,15 +11,35 @@ Windows용 Python 앱. 실제 v0.1 소스를 기반으로 확장했습니다. st
 
 이 방법은 이미 작동하는 AI/CUDA 환경을 그대로 사용합니다. 기존 v0.1 폴더를 삭제하거나 이동하면 실행 경로를 다시 지정해야 합니다.
 
-## 새로 설치하기
+## 새로 설치하기 (원클릭)
 
-1. Python **3.11 64비트**와 Python Launcher 설치: https://www.python.org/downloads/windows/
-2. `install_ui.bat` 실행 → 완료 메시지 확인.
-3. `run.bat` 실행. 수동 편집, 재생, 파형, LRC/SRT는 여기까지로 사용할 수 있습니다.
-4. AI도 쓰려면 아래 CUDA 안내를 진행한 뒤 `install_ai.bat` 실행.
-5. FFmpeg 설치 후 `ffmpeg.exe`가 있는 폴더를 PATH에 추가하고 창을 다시 여세요: https://ffmpeg.org/download.html
+1. ZIP을 **새 폴더에 모두 압축 해제**하고 그 폴더를 그대로 두세요.
+2. **`setup_and_run.bat`을 더블클릭**하세요. (`처음 설치 및 실행.bat`도 같은 동작입니다.)
+   - Python **3.11 64비트**가 없으면 `winget`으로 자동 설치를 시도하고, 설치된 위치를 찾아 **창을 다시 열지 않고** 바로 이어서 `.venv`를 만듭니다.
+   - FFmpeg가 PATH에도 앱 폴더에도 없으면 `winget`으로 자동 설치를 시도하고 `ffmpeg\bin\ffmpeg.exe`로 복사합니다.
+   - `.venv` 생성 → UI 의존성 설치 → AI 의존성 설치 여부 선택(Y/N) → 앱 실행까지 한 번에 진행합니다.
+3. 다음부터는 **`run.bat`만 더블클릭**하세요. 설치를 다시 하지 않고, 실행할 때 새 버전을 조용히 확인해 자동 업데이트합니다.
+
+`winget`이 없는 PC(예: 아주 오래된 Windows)에서는 자동 설치 대신 안내 링크가 나옵니다. Python은 https://www.python.org/downloads/windows/ , FFmpeg는 https://ffmpeg.org/download.html 에서 받아 설치한 뒤 `setup_and_run.bat`을 다시 실행하세요.
+
+수동으로 나눠 설치하려면 예전처럼 `install_ui.bat` → `install_ai.bat` 순서를 써도 됩니다.
 
 Qt의 재생/파형 디코더와 AI용 외부 FFmpeg는 별개입니다. 음악이 재생돼도 AI용 FFmpeg가 없을 수 있습니다.
+
+## 자동 업데이트
+
+`run.bat`은 앱을 켜기 전에 GitHub의 최신 `main` 커밋을 짧게 확인합니다(3초 안팎). 새 버전이 있으면 코드 파일만 내려받아 바꾸고, 그다음 앱을 실행합니다.
+
+- **git이 필요 없습니다.** Python 표준 라이브러리만 씁니다.
+- **보존되는 것**: `.venv\`(설치된 패키지), 프로젝트 파일(`.json`), 이미지·영상 결과물, `ffmpeg\` 폴더, 그 밖에 사용자가 만든 파일. 업데이터는 프로그램 코드(`main.py`, `lyricsync\*.py`, `tests\*.py`, `*.bat`, `requirements-*.txt`, `README*`, `CHANGELOG*`, `TEST_RESULTS*`)만 바꿉니다.
+- **의존성**: `requirements-ui.txt` / `requirements-ai.txt` 내용이 바뀐 경우에만 pip 설치를 다시 합니다. AI 패키지는 이전에 AI 설치를 선택한 경우(`.venv\ai-installed.ok`)에만 자동 설치합니다.
+- **실패해도 앱은 켜집니다**: 오프라인, GitHub API 제한(403/429), 시간 초과, ZIP 손상, 파일 잠금이면 기존 버전 그대로 실행합니다. 중간에 실패하면 그때까지 바꾼 파일을 원래대로 되돌립니다.
+- **업데이트 끄기**: `run.bat --no-update` (바로가기 속성의 대상 뒤에 붙이면 됩니다).
+- **수동 업데이트**: `update.bat`을 더블클릭하세요. 진행 상황이 자세히 나옵니다.
+- **실행 중이던 배치 파일**(`run.bat`, `update.bat`)은 덮어쓰지 않고 `run.bat.new`처럼 옆에 저장해 두었다가 다음 수동 업데이트 때 반영합니다.
+- 업데이트 확인 기록은 앱 폴더의 `.app_version`과 `update.log`에 남습니다. 문제가 생기면 이 두 파일을 보세요.
+
+이 기능이 들어 있는 ZIP을 한 번 받아 둔 뒤부터 자동 업데이트가 적용됩니다. 그 전에 받은 폴더는 새 ZIP으로 한 번만 다시 풀어 주세요.
 
 ### RTX 3060 설정
 
