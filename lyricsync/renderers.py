@@ -23,7 +23,7 @@ Two things are shared by every template and therefore live here:
   over the photo instead of a hard-coded alpha.
 * `draw_karaoke_line(...)` fills the lyric letters themselves left to right.
   Every karaoke-family template uses it, so the sung part of the line is the
-  letter colour and not just a progress bar underneath.
+  letter colour itself; no template draws a separate progress bar.
 
 Everything here is standard-library plus Qt. No model, no paid API.
 """
@@ -551,26 +551,13 @@ def _draw_lyric_line(ctx, box, align):
         p.restore()
 
 
-def _draw_progress_bar(ctx, rect):
-    """The sung share of the current line, drawn as a clean track and fill."""
-    p = ctx.painter
-    track = QColor(ctx.ink); track.setAlpha(48)
-    p.setPen(Qt.NoPen); p.setBrush(track)
-    p.drawRoundedRect(rect, rect.height()/2, rect.height()/2)
-    fill = max(0.0, min(1.0, ctx.fill))
-    if fill > 0:
-        p.setBrush(QColor(ctx.accent))
-        p.drawRoundedRect(QRectF(rect.x(), rect.y(), max(rect.height(), rect.width()*fill), rect.height()),
-                          rect.height()/2, rect.height()/2)
-
-
 def _draw_footer(ctx, margin):
-    """Karaoke bar, real-band bars and the accent rule under the lyric block."""
+    """Real-band bars and the accent rule under the lyric block.
+
+    No progress bar: the sung share of the line is shown by the lyric letters
+    themselves, never by a filling track along the bottom of the frame.
+    """
     p, w, h, scale = ctx.painter, ctx.w, ctx.h, ctx.scale
-    if ctx.style == 'karaoke' and ctx.text:
-        # Frame accurate line progress; no inaccurate word/phoneme claims.
-        bar = QRectF(margin, h*.88, w-2*margin, max(5, 9*scale))
-        _draw_progress_bar(ctx, bar)
     if ctx.style == 'visualizer':
         # Real band energy when the audio was analysed; decorative otherwise.
         bars = QRectF(margin, h*.785, w-2*margin, h*.055)
@@ -715,14 +702,6 @@ def _render_lyricscard(ctx):
                       panel.width()*.96, row_rect(1).height())
         highlight = QColor(accent); highlight.setAlpha(46)
         p.setPen(Qt.NoPen); p.setBrush(highlight); p.drawRoundedRect(band, 12*sc, 12*sc)
-        channel = QRectF(band.left()+band.width()*.02, band.bottom()-max(6., 9*sc),
-                         band.width()*.96, max(3., 4*sc))
-        track = QColor(accent); track.setAlpha(70)
-        p.fillRect(channel, track)
-        if fill > 0:
-            p.fillRect(QRectF(channel.x(), channel.y(), channel.width()*fill, channel.height()), QColor(accent))
-            p.fillRect(QRectF(channel.x()+channel.width()*fill-max(1., 2*sc), channel.y()-max(1., 2*sc),
-                              max(2., 3*sc), channel.height()+max(2., 4*sc)), QColor(ctx.ink))
         for i, line in enumerate((previous, nxt)):
             if line:
                 area = row_rect(0 if i == 0 else 2)
@@ -737,8 +716,9 @@ def _render_lyricscard(ctx):
                     except ValueError:
                         continue
         if text:
-            region = QRectF(band.x()+band.width()*.02, band.top()+band.height()*.06,
-                            band.width()*.96, band.height()*.76)
+            # No progress bar under the line, so the lyric sits centred in the band.
+            region = QRectF(band.x()+band.width()*.02, band.top()+band.height()*.10,
+                            band.width()*.96, band.height()*.80)
             current = QColor(adjacent_colour) if waiting else QColor(current_colour)
             base = QColor(adjacent_colour) if waiting else QColor(current_colour)
             if not waiting:
@@ -894,14 +874,6 @@ def _render_karaoke(ctx):
                               fill, base, ctx.fill, outline, max(2., 4.5*scale), None, 0, True, 2)
     finally:
         p.restore()
-    # Bottom machine bar: track, fill and the sung percentage in dots.
-    bar = QRectF(margin, h*.82, w-2*margin, max(6., 11*scale))
-    _draw_progress_bar(ctx, bar)
-    p.setPen(Qt.NoPen)
-    for index in range(5):
-        dot = QColor(ctx.ink); dot.setAlpha(90)
-        p.setBrush(dot)
-        p.drawEllipse(QPointF(w*.5 + (index-2)*w*.035, h*.90), max(1.5, 2.4*scale), max(1.5, 2.4*scale))
 
 
 register_renderer('karaoke', _render_karaoke)
@@ -934,7 +906,6 @@ def _render_dualline(ctx):
         preview = QColor(ctx.accent); preview.setAlpha(190)
         draw_fitted(p, QRectF(margin, h*.69, w-2*margin, h*.09), '♪ ' + nxt,
                     ctx.options['font'], ctx.options['font_size']*scale*.62, preview, False, Qt.AlignCenter)
-    _draw_progress_bar(ctx, QRectF(margin, h*.845, w-2*margin, max(5., 8*scale)))
 
 
 register_renderer('dualline', _render_dualline)
@@ -966,7 +937,6 @@ def _render_glow(ctx):
                               QColor(ctx.accent), max(8., 16*scale), True, 2)
     finally:
         p.restore()
-    _draw_progress_bar(ctx, QRectF(margin, h*.82, w-2*margin, max(5., 8*scale)))
     p.fillRect(QRectF(margin, h*.92, w-2*margin, max(1, scale)), QColor(ctx.accent))
 
 
@@ -986,7 +956,6 @@ def _render_spectrum(ctx):
     values = bar_values(ctx.spectrum, ctx.time, 64)
     draw_bars(p, QRectF(margin, h*.58, w-2*margin, h*.26), ctx.accent, values,
               ctx.progress, 64, .26, True, 240)
-    _draw_progress_bar(ctx, QRectF(margin, h*.90, w-2*margin, max(4., 6*scale)))
 
 
 register_renderer('spectrum', _render_spectrum)
@@ -1117,7 +1086,6 @@ def _render_cassette(ctx):
     values = bar_values(ctx.spectrum, ctx.time, 40)
     draw_bars(p, QRectF(margin, strip_y, w-2*margin, h*.06), ctx.accent, values,
               ctx.progress, 40, .34, False, 190)
-    _draw_progress_bar(ctx, QRectF(margin, h*.90, w-2*margin, max(4., 6*scale)))
 
 
 register_renderer('cassette', _render_cassette)
@@ -1149,7 +1117,6 @@ def _render_rings(ctx):
                  QRectF(margin, h*.20, w-2*margin, h*.05), Qt.AlignCenter, 30*scale,
                  h*.07, 18*scale)
     _draw_lyric_line(ctx, QRectF(margin, h*.33, w-2*margin, h*.34), Qt.AlignCenter)
-    _draw_progress_bar(ctx, QRectF(margin, h*.84, w-2*margin, max(4., 6*scale)))
 
 
 register_renderer('rings', _render_rings)
@@ -1183,7 +1150,6 @@ def _render_focus(ctx):
                      QColor(ctx.accent), base, ctx.fill, True, 2)
     finally:
         p.restore()
-    _draw_progress_bar(ctx, QRectF(margin, h*.80, w*.36, max(4., 7*scale)))
     p.fillRect(QRectF(margin, h*.92, w-2*margin, max(1, scale)), QColor(ctx.accent))
 
 
