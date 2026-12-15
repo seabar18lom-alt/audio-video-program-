@@ -477,3 +477,70 @@ QT_QPA_PLATFORM=offscreen python -m unittest discover -s tests -v
 
 - Windows 실기(Malgun Gothic, 실제 GPU/NVENC), 실제 곡 음원으로의 장시간 렌더링.
 - 이 컨테이너에는 QMediaPlayer 백엔드가 없어 실시간 싱크 미리보기의 **재생**은 확인하지 못했습니다(프레임 경로는 바이트 비교로 확인).
+
+# v0.12 검증 기록 — LP 판 느린 회전 · 앨범 이미지가 판에 붙어 함께 회전
+
+검증일: 2026-12-16. Linux 컨테이너 / Python 3.12.16 / PySide6 6.12.1(offscreen) / FFmpeg 9.0.2.
+사용자 요청: "싱크프로그램 봤는데 다좋은데 고급 lp라던가 이미지가 판에 붙어서 같이 돌아가야해 느리게"
+
+## 실행 결과
+
+- `QT_QPA_PLATFORM=offscreen python -m unittest discover -s tests`: **225개 중 224개 통과, 실패 1개.**
+  실패 1개는 기존 환경 문제인 `test_v02.Editor.test_waveform_decode_and_seek`입니다(`Failed to initialize QMediaPlayer "Not available"` — v0.8 기록부터 동일, 이번 변경과 무관).
+- `python -m pytest tests`: **224 passed, 1 failed, 958 subtests passed** (같은 1건).
+- `python -m pytest tests/test_disc_spin.py -v`: **19 passed, 44 subtests passed** (신규 파일, 아래 표).
+- `python -m py_compile lyricsync/renderers.py tests/test_disc_spin.py`: 통과.
+
+## 요구된 테스트 표
+
+| 구분 | 테스트 | 확인한 것 | 결과 |
+|---|---|---|---|
+| 정상 1 | `DetailedLpSpin::test_three_moments_draw_three_different_turns` | `lpplayer` + 앨범 사진, t=0·2·5초의 라벨 원 안 픽셀이 세 쌍 모두 200곳 이상 다름(실제로 돌아감) | 통과 |
+| 정상 1 | `DetailedLpSpin::test_the_lamp_sheen_rim_and_frame_stay_still` | 판 바깥 링(0.94~0.985R)과 판 밖 전체(톤암·제목·가사)에서 t=0과 t=5 프레임 차이 **0픽셀** — 조명 반사와 톤암이 제자리 | 통과 |
+| 정상 2 | `TurntableSpin::test_the_label_turns_between_zero_and_two_seconds` | `vinylspin` + 앨범 사진, t=0과 t=2 라벨 원 안 150곳 이상 다름 | 통과 |
+| 정상 2 | `TurntableSpin::test_the_record_itself_turns_too` | 판 가장자리의 회전 반사(glint)가 t=0과 t=2에서 이동 | 통과 |
+| 예외 1 | `MissingPhotoOrTime::test_no_album_photo_draws_the_accent_label_and_it_turns` | 사진 없음(`ctx.picture is None`)에서 `lpplayer`·`vinylspin` 모두 크래시 없이 포인트 색 라벨이 그려지고, 회전 표시가 돌아감 | 통과 |
+| 예외 2 | `MissingPhotoOrTime::test_a_still_frame_without_time_equals_the_first_frame` | `time`이 `None`·0·-2·`NaN`·`inf`일 때 첫 프레임(t=0)과 **바이트 동일** — 각도 0으로 안전하게 떨어짐 | 통과 |
+| 예외 3 | `LabelFillsTheCircle::test_every_photo_shape_fills_the_label` | 사진 비율 1:1·16:9·9:16·4:5 × 두 템플릿: 라벨 원 가장자리(0.86~0.95R)에 **빈 판이 비치는 픽셀 0곳** | 통과 |
+| 예외 3 | `LabelFillsTheCircle::test_every_frame_size_keeps_the_label_centred` | 화면 비율 16:9·9:16·1:1·4:5 × 두 템플릿: 라벨 원이 꽉 차고 스핀들이 라벨 중심에 옴 | 통과 |
+
+## 추가로 넣은 검사 (같은 파일)
+
+| 테스트 | 확인한 것 | 결과 |
+|---|---|---|
+| `SpinAngle::test_one_turn_takes_twenty_seconds` | `SPIN_DEGREES_PER_SECOND = 18.0` — 5s=90°, 10s=180°, 20s=0°(한 바퀴) | 통과 |
+| `SpinAngle::test_each_frame_moves_less_than_a_degree` | 30fps 300프레임에서 프레임 간 각도 차가 모두 1° 미만(0.6°) — 끊김 없이 부드러움 | 통과 |
+| `SpinAngle::test_missing_or_odd_time_is_the_start_of_the_song` | 숫자가 아닌 문자열 등은 0°, 파싱되는 값은 그대로 사용 | 통과 |
+| `DetailedLpSpin::test_the_surface_marks_turn_under_the_light` | 동심원 음구만으로는 회전이 안 보이므로 넣은 판 표면 스크래치가 실제로 돌아감 | 통과 |
+| `DetailedLpSpin::test_the_spindle_hole_stays_crisp_on_top` | 스핀들 구멍(중심 2.8%R)은 라벨 위에서 픽셀 변화 0 — 회전해도 뭉개지지 않음 | 통과 |
+| `DetailedLpSpin::test_the_label_photo_is_scaled_once_and_the_cache_stays_small` | 같은 사진·라벨 크기는 같은 객체 재사용, 캐시는 `LABEL_COVER_KEEP(3)` 이하 | 통과 |
+| `TurntableSpin::test_both_record_templates_use_the_same_clock` | `lpplayer`·`vinylspin`·`vinyl` 모두 어떤 시각에도 프레임이 그려짐(`vinyl`은 판이 없는 사진 패널) | 통과 |
+| `MissingPhotoOrTime::test_a_very_large_moment_does_not_overflow` | t=999999.9초에서도 프레임 실패 없음 | 통과 |
+| `SpinningVideoPaths::test_the_studio_preview_turns_with_the_playback_clock` | `VideoDialog.frame_at(0.1)`과 `frame_at(2.1)`의 라벨이 다름 — 실시간 미리보기가 재생 시계를 넘겨 회전 | 통과 |
+| `SpinningVideoPaths::test_the_exported_mp4_turns_the_label` | 실제 FFmpeg로 2초 MP4를 인코딩하고 0.15s·1.85s 프레임을 뽑아 라벨 원 안이 150곳 이상 다름 | 통과 |
+
+## 렌더 성능 (720p, 1600×900 사진, 60프레임 최소값)
+
+| 템플릿 | 변경 전(HEAD `12b88be`) | 변경 후 |
+|---|---|---|
+| `lpplayer` | 4.7 ms/프레임 | 4.2 ms/프레임 |
+| `vinylspin` | 1.9 ms/프레임 | 2.2 ms/프레임 |
+
+측정 오차 범위이며, 라벨 사진을 프로젝트당 1회만 축소해 캐시하므로 회전이 렌더 시간을 늘리지 않습니다.
+
+## 미리보기 이미지
+
+`screenshots/lp-spin/` (작업 컨테이너 경로, 사용자에게 보여줄 용도)
+
+- `lpplayer-0s.png`·`lpplayer-3s.png`·`lpplayer-6s.png` — 고급 LP 16:9 전경(앨범 사진 = 沈默 커버)
+- `lpplayer-label-row.png` — 같은 라벨 확대를 t=0·3·6초로 나란히(회전 확인용), 낱장 `lpplayer-label-{0,3,6}s.png`
+- `lpplayer-spin.gif` — 4초(10fps) 회전, `lpplayer-spin-6s.mp4` — 6초 720p 30fps 영상
+- `vinylspin-0s.png`·`vinylspin-3s.png`, `vinylspin-label-row.png` — LP 턴테이블
+- `lpplayer-nophoto-row.png` — 앨범 사진이 없을 때 포인트 색 라벨 + 회전 표시
+- `label-ratios.png` — 1:1·16:9·9:16·4:5 사진에서 라벨 원이 비지 않는지(낱장 `ratio-*.png`)
+
+## 미검증 범위
+
+- Windows 실기(Malgun Gothic 글꼴, 실제 GPU/NVENC)에서의 재생·인코딩. 이 컨테이너는 offscreen 렌더링만 했습니다.
+- 실시간 미리보기의 **음원 재생 위치** 연동(`QMediaPlayer`): 이 컨테이너에는 백엔드가 없어 `frame_at(moment)` 경로만 확인했습니다. 재생이 멈춰도 `clock_position()` 폴백으로 시계가 흐르므로 회전 자체는 확인됩니다.
+- 판 회전 속도를 사용자가 조절하는 설정(이번 요청에는 없음). 필요하면 `SPIN_DEGREES_PER_SECOND` 하나로 조정됩니다.

@@ -965,8 +965,75 @@ def _render_spectrum(ctx):
 register_renderer('spectrum', _render_spectrum)
 
 
+# ---------------------------------------------------------------- spinning record
+# The two record templates (LP 턴테이블 `vinylspin`, 고급 LP `lpplayer`) turn at
+# this one speed so they feel like the same turntable. A real 33⅓ LP turns every
+# 5.5 seconds, which reads as a blur next to a lyric; one turn per 20 seconds
+# keeps the album label legible while it clearly moves. `바이닐`(`vinyl`) is a
+# photo panel with no disc, so it has nothing to turn.
+SPIN_DEGREES_PER_SECOND = 18.0
+
+# The label photo is scaled once per project and size, like the glass blur.
+LABEL_COVER_KEEP = 3
+_LABEL_COVER_CACHE = {}
+_LABEL_COVER_ORDER = []
+
+
+def disc_angle(ctx):
+    """The record's rotation in degrees at `ctx.time` (seconds into the song).
+
+    A missing, non-numeric, infinite or negative moment is the start of the
+    song, so the frame still draws at angle 0 instead of failing: a still
+    preview, an un-timed draft and a first frame all land here.
+    """
+    moment = ctx.time
+    if moment is None:
+        return 0.0
+    try:
+        value = float(moment)
+    except (TypeError, ValueError):
+        return 0.0
+    if not math.isfinite(value) or value <= 0.0:
+        return 0.0
+    return (value*SPIN_DEGREES_PER_SECOND) % 360.0
+
+
+def label_cover(picture, size):
+    """The album photo scaled to cover a `size` px circular label, cached.
+
+    Scaling the full-size photo inside every frame would cost 30 scales a
+    second during an export, so the copy is stored against the QImage's own
+    cache key and the label size — the same trick as the glass player's blur.
+    `KeepAspectRatioByExpanding` guarantees the square (or portrait/landscape)
+    result contains the label circle at any rotation, so a turned label never
+    shows a corner of empty disc.
+    """
+    size = max(1, int(round(size)))
+    key = (picture.cacheKey(), picture.width(), picture.height(), size)
+    cached = _LABEL_COVER_CACHE.get(key)
+    if cached is not None:
+        return cached
+    cover = picture.scaled(size, size, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation)
+    _LABEL_COVER_CACHE[key] = cover
+    _LABEL_COVER_ORDER.append(key)
+    while len(_LABEL_COVER_ORDER) > LABEL_COVER_KEEP:
+        _LABEL_COVER_CACHE.pop(_LABEL_COVER_ORDER.pop(0), None)
+    return cover
+
+
+def clear_label_cache():
+    """Drop the cached label photos (project closed, or a test)."""
+    _LABEL_COVER_CACHE.clear()
+    del _LABEL_COVER_ORDER[:]
+
+
 def _draw_record(ctx, art, angle):
-    """A vinyl record with grooves, a lit edge and a coloured label."""
+    """A vinyl record with grooves, a lit edge and a label that turns with it.
+
+    `angle` is the disc's rotation in degrees: the glint along the grooves and
+    the centre label (the album photo, or the accent colour without one) turn,
+    while the record's own body and edge highlight stay where they are.
+    """
     p, sc = ctx.painter, ctx.scale
     accent = QColor(ctx.accent)
     p.save()
@@ -980,15 +1047,39 @@ def _draw_record(ctx, art, angle):
     for fraction in (.96, .88, .80, .72, .64, .56):
         p.setPen(QPen(QColor(255, 255, 255, 26), max(1., .9*sc)))
         p.drawEllipse(art.center(), art.width()*fraction/2, art.width()*fraction/2)
-    # Rotating sheen so the record reads as spinning.
+    # Rotating sheen so the record reads as spinning. Qt measures arcs
+    # counter-clockwise, so the angle is negated to turn clockwise like a
+    # turntable platter.
     p.setPen(QPen(QColor(255, 255, 255, 44), max(2., 3*sc)))
-    p.drawArc(art, int(angle*16), int(54*16))
+    p.drawArc(art, int(-angle*16), int(54*16))
     p.setPen(QPen(QColor(255, 255, 255, 22), max(1., 1.6*sc)))
-    p.drawArc(art, int((angle+180)*16), int(40*16))
-    # Label and spindle.
+    p.drawArc(art, int(-(angle+180)*16), int(40*16))
+    # Label: the album photo clipped into the circle and turned with the disc,
+    # or the accent colour when the project has no picture. The spindle hole
+    # stays put on top of it.
     label = QRectF(0, 0, art.width()*.34, art.width()*.34)
     label.moveCenter(art.center())
-    p.setPen(Qt.NoPen); p.setBrush(accent); p.drawEllipse(label)
+    p.setPen(Qt.NoPen)
+    # The label is glued to the vinyl, so both of its versions turn with it.
+    p.save()
+    p.translate(art.center()); p.rotate(angle); p.translate(-art.center())
+    if ctx.picture is not None:
+        p.save()
+        label_path = QPainterPath(); label_path.addEllipse(label)
+        p.setClipPath(label_path)
+        p.setRenderHint(QPainter.SmoothPixmapTransform, True)
+        cover = label_cover(ctx.picture, label.width())
+        p.drawImage(QPointF(label.center().x()-cover.width()/2,
+                            label.center().y()-cover.height()/2), cover)
+        p.restore()
+    else:
+        p.setBrush(accent); p.drawEllipse(label)
+        # A flat colour would look still while the disc turned, so the plain
+        # label gets one printed mark that shows the rotation.
+        p.setPen(QPen(mix_colours(ctx.accent, '#ffffff', .55), max(1., 1.6*sc)))
+        p.drawLine(QPointF(art.center().x(), art.center().y()-label.width()*.16),
+                   QPointF(art.center().x(), art.center().y()-label.width()*.40))
+    p.restore()
     p.setBrush(QColor(10, 10, 12)); p.drawEllipse(art.center(), art.width()*.022, art.width()*.022)
     p.restore()
 
@@ -997,7 +1088,7 @@ def _render_vinyl(ctx):
     """A spinning LP with the lyric beside it (below it in portrait)."""
     p, w, h, scale = ctx.painter, ctx.w, ctx.h, ctx.scale
     _draw_plate(ctx)
-    angle = (ctx.time or 0)*48 % 360
+    angle = disc_angle(ctx)
     margin = w*.07
     room = h*.05
     if w >= h:
@@ -1343,6 +1434,9 @@ def clear_blur_cache():
     """Drop the cached blurs (used by the tests and when a project is closed)."""
     _GLASS_BLUR_CACHE.clear()
     del _GLASS_BLUR_ORDER[:]
+    # The record label copies are cached for the same reason and are dropped
+    # with the blurs, so closing a project frees the photo either way.
+    clear_label_cache()
 
 
 # ---------------------------------------------------------------- 실전 노래방
@@ -1559,8 +1653,15 @@ register_renderer('glassplayer', _render_glassplayer)
 
 
 # ---------------------------------------------------------------- 고급 LP 플레이어
-def _draw_detailed_record(ctx, disc):
-    """A record with real grooves, a diagonal sheen and a printed centre label."""
+def _draw_detailed_record(ctx, disc, angle=0.0):
+    """A record with real grooves, a diagonal sheen and a printed centre label.
+
+    `angle` is the disc's rotation in degrees. The grooves are concentric, so
+    the surface also carries a few faint radial marks that turn with the disc:
+    without them a spinning record looks frozen. The diagonal lamp sheen waits
+    over it and the spindle/hole stays on top, exactly like a turntable under a
+    lamp, while the centre label (the album photo) turns with the vinyl.
+    """
     p, sc = ctx.painter, ctx.scale
     centre, radius = disc.center(), disc.width()/2
     shadow = QRadialGradient(QPointF(centre.x(), centre.y()+radius*.09), radius*1.04)
@@ -1581,7 +1682,24 @@ def _draw_detailed_record(ctx, disc):
         p.drawEllipse(centre, radius*fraction, radius*fraction)
         p.setPen(QPen(QColor(0, 0, 0, 34), max(.6, .7*sc)))
         p.drawEllipse(centre, radius*(fraction-.008), radius*(fraction-.008))
-    # Diagonal light sweeping across the disc, like a lamp over vinyl.
+    # Faint marks in the groove field that turn with the disc, so the black
+    # vinyl itself visibly moves under the stationary sheen.
+    p.save()
+    surface = QPainterPath(); surface.addEllipse(disc)
+    p.setClipPath(surface)
+    for offset in (0.0, 122.0, 241.0):
+        theta = math.radians(angle+offset)
+        p.setPen(QPen(QColor(255, 255, 255, 22), max(.8, 1*sc)))
+        p.drawLine(QPointF(centre.x()+math.cos(theta)*radius*.31, centre.y()+math.sin(theta)*radius*.31),
+                   QPointF(centre.x()+math.cos(theta)*radius*.925, centre.y()+math.sin(theta)*radius*.925))
+    # One brighter nick, so the turn is legible even in a small preview.
+    theta = math.radians(angle+63.0)
+    p.setPen(QPen(QColor(255, 255, 255, 46), max(1., 1.6*sc)))
+    p.drawLine(QPointF(centre.x()+math.cos(theta)*radius*.52, centre.y()+math.sin(theta)*radius*.52),
+               QPointF(centre.x()+math.cos(theta)*radius*.87, centre.y()+math.sin(theta)*radius*.87))
+    p.restore()
+    # Diagonal light waiting across the disc, like a lamp over vinyl. It does
+    # not turn: the light stays, the record moves under it.
     p.save()
     clip = QPainterPath(); clip.addEllipse(disc)
     p.setClipPath(clip)
@@ -1599,11 +1717,13 @@ def _draw_detailed_record(ctx, disc):
     p.save()
     label_path = QPainterPath(); label_path.addEllipse(label)
     p.setClipPath(label_path)
+    p.setRenderHint(QPainter.SmoothPixmapTransform, True)
+    # The printed label is glued to the vinyl, so it turns with it.
+    p.translate(centre); p.rotate(angle); p.translate(-centre)
     if ctx.picture is not None:
-        cover = ctx.picture.scaled(int(label.width()), int(label.height()),
-                                   Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation)
-        p.drawImage(int(label.center().x()-cover.width()/2),
-                    int(label.center().y()-cover.height()/2), cover)
+        cover = label_cover(ctx.picture, label.width())
+        p.drawImage(QPointF(label.center().x()-cover.width()/2,
+                            label.center().y()-cover.height()/2), cover)
     else:
         tone = QRadialGradient(centre, radius*.32)
         tone.setColorAt(0, mix_colours(ctx.accent, '#ffffff', .34))
@@ -1613,6 +1733,11 @@ def _draw_detailed_record(ctx, disc):
         p.setPen(QPen(QColor(255, 255, 255, 74), max(1., 1*sc)))
         p.drawEllipse(label.adjusted(label.width()*.24, label.height()*.24,
                                      -label.width()*.24, -label.height()*.24))
+        # A plain gradient would look still while the disc turned, so the
+        # fallback label gets one printed tick that shows the rotation.
+        p.setPen(QPen(QColor(255, 255, 255, 190), max(1., 1.8*sc)))
+        p.drawLine(QPointF(centre.x(), centre.y()-label.height()*.22),
+                   QPointF(centre.x(), centre.y()-label.height()*.44))
     p.restore()
     p.setBrush(Qt.NoBrush)
     p.setPen(QPen(QColor(0, 0, 0, 100), max(1., 1.4*sc)))
@@ -1709,7 +1834,7 @@ def _render_lpplayer(ctx):
         wash.setColorAt(.45, QColor(4, 5, 8, 104))
         wash.setColorAt(1, QColor(4, 5, 8, 165))
         p.fillRect(QRectF(0, h*.42, w, h*.58), wash)
-    _draw_detailed_record(ctx, disc)
+    _draw_detailed_record(ctx, disc, disc_angle(ctx))
     _draw_tonearm(ctx, disc)
     _draw_cinematic_bars(ctx)
     p.setPen(Qt.NoPen); p.setBrush(QColor(ctx.accent)); p.drawRect(rule)
