@@ -318,7 +318,8 @@ class VideoDialog(QDialog):
             words = item['row'].get('words') if item['row'] else None
             return video.render_frame(item['text'], options, self.picture, values['portion'],
                                       item['adjacent'], words, moment, self.spectrum, values['alpha'],
-                                      item['upcoming'], values['scroll'], item['gap'], values['span'])
+                                      item['upcoming'], values['scroll'], item['gap'], values['span'],
+                                      item['line_index'])
         # Untimed draft rows: preview the chosen line without a timeline.
         index = self.active_row(moment)
         text, words, adjacent, portion, alpha = '', None, ('', ''), 0.0, 1.0
@@ -334,19 +335,22 @@ class VideoDialog(QDialog):
             else:
                 adjacent = self.neighbours(index)
         return video.render_frame(text, options, self.picture, portion, adjacent, words, moment,
-                                  self.spectrum, alpha)
+                                  self.spectrum, alpha, '', 1.0, False, None,
+                                  0 if index is None else index)
 
     def playback_plan(self, design=None):
         """The export's segment plan, or None while the rows have no usable times.
 
-        Cached per card/non-card layout because only a lyric card carries the
-        gap preview and the scroll flag; the rows and duration fix the rest.
+        Cached per layout kind because only a card (or the glass player) carries
+        the gap preview, the scroll flag and the two-row queue carry `line_index`;
+        the rows and duration fix the rest.
         """
         design = design or video.design_for(self.options['template'], self.options['color_theme'],
                                            self.options['custom_accent'])
-        card = design['layout'] == 'lyricscard'
+        shape = (design['layout'] in ('lyricscard', 'glassplayer'),
+                 design['layout'] == 'realkaraoke')
         cached = self.playback_plan_cache
-        if cached is not None and cached[0] == card:
+        if cached is not None and cached[0] == shape:
             return cached[1]
         try:
             cues = [row for row in self.rows if row['text'].strip()]
@@ -354,7 +358,7 @@ class VideoDialog(QDialog):
             plan = video.segment_plan(segments, cues, design)
         except (ValueError, TypeError):
             return None
-        self.playback_plan_cache = (card, plan)
+        self.playback_plan_cache = (shape, plan)
         return plan
 
     def show_frame(self, image):
@@ -679,8 +683,10 @@ class VideoDialog(QDialog):
                 self.render_playback(self.position_seconds)
                 return
             words, moment = self.preview_moment()
+            index = self.cue.currentIndex() - 1
             image = video.render_frame(self.cue.currentData() or '', options, self.picture, .45,
-                                       self.preview_neighbours(), words, moment)
+                                       self.preview_neighbours(), words, moment, None, 1.0, '', 1.0,
+                                       False, None, 0 if index < 0 else index)
             self.show_frame(image)
             if not self.worker or not self.worker.isRunning():
                 self.status.setText('미리보기 · ▶ 싱크 미리보기로 음원에 맞춰 재생해 볼 수 있습니다.')

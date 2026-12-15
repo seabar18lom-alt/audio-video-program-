@@ -32,7 +32,7 @@ from .renderers import (DEFAULT_DIM, DIM_MAX, DIM_MIN, FADE_IN_SECONDS, FADE_OUT
 TEMPLATES = {key: value['label'] for key, value in CATALOG.items()}
 SIZES = {'가로 HD · 1280×720': (1280, 720), '가로 FHD · 1920×1080': (1920, 1080),
          '세로 쇼츠 · 720×1280': (720, 1280), '세로 FHD · 1080×1920': (1080, 1920),
-         '정사각 · 1080×1080': (1080, 1080)}
+         '정사각 · 1080×1080': (1080, 1080), '세로 4:5 · 1080×1350': (1080, 1350)}
 # `dim` is the darkness left over the background photo, in percent. 40 % keeps
 # a photo visible instead of the fixed 70~80 % cover the first versions used.
 # `color_theme` is a palette preset ('template' = the colours the template was
@@ -413,7 +413,8 @@ def phase_budget(cues):
 
 
 def render_frame(text, options, picture=None, progress=0.0, adjacent=None, words=None, time=None,
-                 spectrum=None, transition=1.0, upcoming='', scroll=1.0, gap=False, span=None):
+                 spectrum=None, transition=1.0, upcoming='', scroll=1.0, gap=False, span=None,
+                 line_index=0):
     """Draw one frame with the renderer registered for the template's layout.
 
     The signature and behaviour are the stage 1/2 contract: the original 20
@@ -423,8 +424,9 @@ def render_frame(text, options, picture=None, progress=0.0, adjacent=None, words
 
     `upcoming` carries the next lyric while an instrumental gap is on screen,
     `scroll` is the 0..1 row slide of a lyric card and `span` the current
-    segment's (start, end) in seconds. All three have neutral defaults, so a
-    still frame drawn without them looks exactly like a settled lyric line.
+    segment's (start, end) in seconds. `line_index` is which lyric row is on
+    screen (0 = the first line), which 실전 노래방 uses to alternate its two rows;
+    it defaults to 0, so a still frame and every older renderer are unaffected.
     """
     options = settings(options)
     w, h = SIZES[options['size']]
@@ -433,11 +435,16 @@ def render_frame(text, options, picture=None, progress=0.0, adjacent=None, words
     p = QPainter(image); p.setRenderHint(QPainter.Antialiasing)
     try:
         design = design_for(options['template'], options['color_theme'], options['custom_accent'])
+        try:
+            row_index = max(0, int(line_index))
+        except (TypeError, ValueError):
+            row_index = 0
         context = RenderContext(painter=p, width=w, height=h, options=options, design=design,
                                 picture=picture, text='' if text is None else text,
                                 progress=progress, adjacent=adjacent or ('', ''),
                                 words=words, time=time, spectrum=spectrum, transition=transition,
-                                upcoming=upcoming or '', scroll=scroll, gap=bool(gap), span=span)
+                                upcoming=upcoming or '', scroll=scroll, gap=bool(gap), span=span,
+                                line_index=row_index)
         renderer_for(design['layout'])(context)
     finally: p.end()
     return image
@@ -464,12 +471,16 @@ def frame_bytes(image):
 def segment_plan(segments, cues, design):
     """Per-timeline-segment text, word timings and neighbour lines (fixed per cue).
 
-    A lyric card also gets `upcoming` for its instrumental gaps: while no line
-    is being sung the next one waits dim in the current slot, so the panel never
-    empties between two lyrics, and `scroll` says whether the line still has to
-    slide in (a line that waited through the gap is already in place).
+    A lyric card (and the glass player) also gets `upcoming` for its instrumental
+    gaps: while no line is being sung the next one waits dim in the current slot,
+    so the panel never empties between two lyrics, and `scroll` says whether the
+    line still has to slide in (a line that waited through the gap is already in
+    place). 실전 노래방 gets the same waiting line, because its two rows alternate
+    and it needs to know which row is which: `line_index` carries the row number
+    (0 = the song's first line), and during a gap it is the row that is coming.
     """
-    card = design['layout'] == 'lyricscard'
+    panel = design['layout'] in ('lyricscard', 'glassplayer')
+    queue = design['layout'] == 'realkaraoke'
     plan, cue_index = [], -1
     for position, (start, end, text) in enumerate(segments):
         row = None
@@ -480,7 +491,7 @@ def segment_plan(segments, cues, design):
         following = next((segments[j][2] for j in range(position+1, len(segments)) if segments[j][2]), '')
         upcoming = ''
         adjacent = None
-        if card:
+        if panel or queue:
             if text:
                 adjacent = (previous, following)
             else:
@@ -491,7 +502,8 @@ def segment_plan(segments, cues, design):
                 adjacent = ('' if upcoming == previous else previous,
                             '' if upcoming else following)
         plan.append(dict(start=start, end=end, text=text, row=row, adjacent=adjacent,
-                         upcoming=upcoming, gap=not text, scroll=True))
+                         upcoming=upcoming, gap=not text, scroll=True,
+                         line_index=cue_index if text or not following else cue_index+1))
     for before, here in zip(plan, plan[1:]):
         if before['upcoming'] and before['upcoming'] == here['text'] and here['text']:
             here['scroll'] = False
@@ -562,7 +574,8 @@ def _encode_attempt(ffmpeg, folder, encoder, width, height, fps, audio, duration
                 words = item['row'].get('words') if item['row'] else None
                 image = render_frame(item['text'], options, picture, portion,
                                      item['adjacent'], words, moment, spectrum, alpha,
-                                     item['upcoming'], slide, item['gap'], (start/fps, end/fps))
+                                     item['upcoming'], slide, item['gap'], (start/fps, end/fps),
+                                     item['line_index'])
                 try:
                     proc.stdin.write(frame_bytes(image))
                 except (BrokenPipeError, OSError, ValueError):

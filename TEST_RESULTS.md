@@ -400,3 +400,80 @@ QT_QPA_PLATFORM=offscreen /workspace/.venv-test/bin/python -m unittest discover 
 - Windows에서 실행 중인 `.bat`의 `os.replace` 잠금 동작. 잠기면 `.new`로 남기는 경로를 코드로만 확인했습니다.
 - 관리자 권한이 필요한 환경, 공백·한글 경로에서의 실제 실행.
 - 첫 실행 시 PySide6 다운로드 시간, AI 패키지 대용량 다운로드.
+
+# v0.11 검증 기록 (고퀄리티 신규 템플릿 6종 · 4:5 세로 크기)
+
+검증일: 2026-12-15. Linux 컨테이너 / Python 3.12 / PySide6 6.8.3(offscreen) / FFmpeg 9.x.
+컨테이너에 Malgun Gothic이 없어 미리보기 이미지는 `NanumGothic`(Regular/Bold 등록)으로 그렸습니다(앱 기본값은 Windows의 Malgun Gothic).
+Qt 라이브러리는 `/workspace/tmp/sysroot/usr/lib/x86_64-linux-gnu`(+`/pulseaudio`)를 `LD_LIBRARY_PATH`로 연결했습니다.
+
+## 실행 결과
+
+명령:
+
+```
+LD_LIBRARY_PATH=/workspace/tmp/sysroot/usr/lib/x86_64-linux-gnu/pulseaudio:/workspace/tmp/sysroot/usr/lib/x86_64-linux-gnu \
+QT_QPA_PLATFORM=offscreen python -m unittest discover -s tests -v
+```
+
+- 결과: **206개 중 205개 통과, 실패 1개, 스킵 0개**.
+  - 실패 1개는 v0.8·v0.9·v0.10과 같은 환경 문제 `test_v02.Editor.test_waveform_decode_and_seek`입니다.
+    이 컨테이너에는 QMediaPlayer 백엔드가 없어 재생 위치가 0으로 남습니다(`Failed to initialize QMediaPlayer "Not available"`).
+    v0.11 변경 전 커밋(`0e057bd`)을 그대로 클론해 같은 검사를 돌려 **동일하게 실패**하는 것을 확인했습니다(코드 문제 아님).
+  - v0.10 기준선(같은 컨테이너): 166개 중 165개 통과. 이번에 27개가 늘었습니다(`tests/test_stage6.py`).
+- `python3 -m py_compile main.py diagnose.py lyricsync/*.py tests/*.py` 통과.
+
+## 회귀 확인 (기존 30개 템플릿 픽셀 동일성)
+
+- 30개 템플릿 × 5개 화면 크기 × 3가지 상태(가사 · 간주 · 줄바꿈/긴 가사), 배경 사진 포함 **450프레임**을
+  이번 트리와 `0e057bd` 클론에서 각각 렌더링해 SHA-1을 비교했습니다: **450개 모두 일치, diff 0줄**.
+  `line_index`를 추가했지만 기본값이 0이고 기존 렌더러는 이 값을 읽지 않으므로 화면이 완전히 같습니다.
+
+## 정상 2 / 예외 3 (비개발자 디렉터 검증 프로토콜)
+
+| 구분 | 테스트 | 확인한 것 | 결과 |
+|---|---|---|---|
+| 정상 1 | `test_every_new_template_renders_in_every_ratio` 등 `EveryNewTemplateHoldsUp` 5개 | 신규 6종 × 4개 비율(16:9·9:16·1:1·4:5) 렌더링, 13개 색 조합 전수 재칠(각 300px 이상 변화), 배경 어둡기 0/85 반응, 제목 16/100px + 아주 긴 제목, 제목 크기 증가(픽셀 바운딩박스) | 통과 |
+| 정상 2 | `RealKaraokeRows` 8개 | 짝수 줄은 윗줄(왼쪽)·홀수 줄은 아랫줄(오른쪽)에서 채워짐, 다음 가사가 반대 줄에 대기, 간주에는 곧 부를 줄이 그 줄 자리에서 대기, `segment_plan`의 `line_index` 값, 스튜디오 `frame_at()`과 `render_frame()`의 **바이트 단위 동일 프레임**, 신규 6종이 `_draw_footer`(하단 진행 바)를 호출하지 않음 | 통과 |
+| 예외 1 | `test_an_audio_only_project_renders_every_new_template` | 배경 사진이 없는 오디오 전용 상태에서 6종 × 4개 비율 모두 렌더링(빈 화면 아님, 평균 밝기 6 이상) | 통과 |
+| 예외 2 | `GlassPlayerBlur` 4개 | 같은 사진·크기는 **같은 블러 객체 재사용**, 다른 크기는 새 블러, 캐시 3개 제한(8가지 크기로 확인), 24프레임 연속 렌더에서 캐시 항목 1개 유지 + 프레임당 0.35초 미만 | 통과 |
+| 예외 3 | `test_a_long_lyric_is_wrapped_or_shortened_never_dropped` 외 `NewTemplateExceptions` 5개 | 200자 이상 한국어·일본어·영어 가사를 6종 × 4개 비율에서 렌더링(프레임 실패 없음, 가사가 사라지지 않음), 두 줄 가사, 이웃 가사 없는 정지 프레임, 잘못된 `line_index`(-3·999·None·'x') 클램프 | 통과 |
+
+## 취약 지점 3곳과 보완
+
+1. **블러를 프레임마다 계산하면 30fps가 무너짐** → `blurred_picture()`가 이미지 cacheKey + 크기로 결과를 캐시(최대 3개)하고,
+   테스트가 캐시 항목 수와 프레임당 시간(0.35초 미만)을 검사합니다.
+2. **아주 긴 가사에서 `draw_fitted`/`draw_karaoke`가 `ValueError`로 프레임을 실패시킴** → 신규 템플릿은
+   `draw_text_safe`·`draw_karaoke_safe`·`draw_sung_line`(한 줄 축소 + `…` 말줄임)을 쓰도록 하고, 실제로 200자 가사 3개 언어 ×
+   6종 × 4비율을 렌더링해 실패 0을 확인했습니다. (검증 중 `lpplayer` 1:1에서 실제로 실패해 이 경로로 고쳤습니다.)
+3. **`line_index`가 미리보기와 내보내기 중 한쪽에만 전달되면 화면이 달라짐** → `segment_plan`이 줄 번호를 계산해
+   `video_dialog.frame_at`과 `_encode_attempt`가 같은 값을 넘기고, 테스트가 두 프레임을 바이트로 비교합니다.
+
+## 실제 MP4 확인 (`scripts/stage6_export_check.py`)
+
+4.5초 무음 WAV + 배경 사진으로 신규 6종을 실제 인코딩하고 ffprobe로 확인했습니다(모두 1280×720, `30/1`, 135프레임).
+
+| 템플릿 | 파일 크기 | 프레임 |
+|---|---|---|
+| `realkaraoke` | 49,791 B | 135 |
+| `glassplayer` | 62,855 B | 135 |
+| `lpplayer` | 66,826 B | 135 |
+| `bokeh` | 109,791 B | 135 |
+| `ink` | 73,745 B | 135 |
+| `letterbox` | 50,225 B | 135 |
+
+## 미리보기 이미지
+
+`screenshots/new-templates/`에 27개를 저장했습니다(사용자에게 보여줄 용도).
+
+- `contact-sheet-6.png` — 신규 6종 16:9 한 장 요약, `contact-sheet-4x5.png` — 6종 4:5 세로 요약
+- `<템플릿>-16x9.png`, `<템플릿>-4x5.png` — 6종 각각, `<템플릿>-9x16.png` — 실전 노래방 · 글래스 플레이어 · LP · 레터박스
+- `realkaraoke-odd-line.png` — 홀수 줄(아랫줄 오른쪽)에서 채워지고 다음 줄이 윗줄에 대기하는 장면
+- `glassplayer·bokeh·ink-no-photo.png` — 배경 사진 없는 상태
+- `glassplayer-theme-sunset.png`, `ink-theme-cyber.png`, `lpplayer-theme-lavender.png` — 색 조합 적용
+- `realkaraoke-mp4-frame.png`, `glassplayer-mp4-frame.png` — 실제 MP4에서 뽑은 프레임
+
+## 미검증 범위
+
+- Windows 실기(Malgun Gothic, 실제 GPU/NVENC), 실제 곡 음원으로의 장시간 렌더링.
+- 이 컨테이너에는 QMediaPlayer 백엔드가 없어 실시간 싱크 미리보기의 **재생**은 확인하지 못했습니다(프레임 경로는 바이트 비교로 확인).

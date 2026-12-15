@@ -26,9 +26,11 @@ STYLE_MAP = {
     'vinyl': 'visualizer', 'gallery': 'visualizer', 'cover': 'visualizer', 'ocean': 'visualizer',
     'spectrum': 'visualizer', 'vinylspin': 'visualizer', 'cassette': 'visualizer', 'rings': 'visualizer',
     'ytlyrics': 'lyriccard', 'ytsoft': 'lyriccard', 'ytcinema': 'lyriccard',
+    'glassplayer': 'lyriccard',
     'ember': 'motion', 'rose': 'motion', 'letter': 'motion', 'premiere': 'motion', 'credits': 'motion',
-    'focus': 'motion',
-    'subbar': 'fade',
+    'focus': 'motion', 'bokeh': 'motion',
+    'subbar': 'fade', 'ink': 'fade', 'letterbox': 'fade',
+    'realkaraoke': 'karaoke', 'lpplayer': 'visualizer',
 }
 
 # key, label, palette, layout, background, gradient, ink, accent
@@ -40,6 +42,8 @@ ENTRIES = [
     ('spotlight', '스포트라이트', 'cinematic', 'center', '#17121c', '#493747', '#fff6ff', '#d0a2c5'),
     ('cinema', '시네마 자막', 'cinematic', 'bottom', '#101723', '#20374a', '#f4f5f8', '#55d6bf'),
     ('subbar', '시네마 자막 바', 'cinematic', 'bottom', '#0d1117', '#1c2836', '#f6f9ff', '#8fd3ff'),
+    ('ink', '먹물 여백', 'light', 'ink', '#f2efe6', '#fbf8f0', '#23201c', '#8d6b4e'),
+    ('letterbox', '시네마틱 레터박스', 'cinematic', 'letterbox', '#0b0d10', '#1c222b', '#f4f1ea', '#c8a86a'),
     # ---------------------------------------------------------------- 노래방
     ('neon', '네온 프레임', 'dark', 'frame', '#180e30', '#342059', '#f8f2ff', '#be92ff'),
     ('nightline', '나이트 라인', 'dark', 'bottom', '#101828', '#26344f', '#edf4ff', '#91baff'),
@@ -48,10 +52,12 @@ ENTRIES = [
     ('noraebang', '정통 노래방', 'dark', 'karaoke', '#141024', '#2b1f57', '#ffffff', '#ffd75e'),
     ('singalong', '싱얼롱 듀얼라인', 'dark', 'dualline', '#0e1a2b', '#1f3a5f', '#f4f9ff', '#62e0c0'),
     ('glow', '네온 글로우', 'dark', 'glow', '#0a0f1a', '#16243a', '#ffffff', '#7cc4ff'),
+    ('realkaraoke', '실전 노래방', 'dark', 'realkaraoke', '#070d1a', '#16294a', '#ffffff', '#6ce0ff'),
     # ---------------------------------------------------------------- 가사카드
     ('ytlyrics', '유튜브 원형 아트 · 가사 강조', 'dark', 'lyricscard', '#15101b', '#32202c', '#ffffff', '#a4436c'),
     ('ytsoft', '유튜브 앨범아트 · 부드러운 가사', 'dark', 'lyricscard', '#101c2a', '#28425a', '#ffffff', '#4278ba'),
     ('ytcinema', '유튜브 시네마 카드', 'cinematic', 'lyricscard', '#12100e', '#2b211a', '#ffffff', '#e2b46a'),
+    ('glassplayer', '글래스 플레이어', 'dark', 'glassplayer', '#0c1118', '#26313d', '#ffffff', '#8fd0ff'),
     # ---------------------------------------------------------------- 파형 · 플레이어
     ('vinyl', '바이닐', 'dark', 'split', '#16181b', '#303139', '#faf4e8', '#dfae69'),
     ('gallery', '갤러리', 'light', 'split', '#e8ecf1', '#f9fafb', '#23364a', '#6d89aa'),
@@ -61,6 +67,7 @@ ENTRIES = [
     ('vinylspin', 'LP 턴테이블', 'cinematic', 'vinyl', '#14110d', '#322a20', '#fdf6e7', '#e6c079'),
     ('cassette', '카세트 테이프', 'light', 'cassette', '#eae6dc', '#f7f4ec', '#2a2620', '#c96a3f'),
     ('rings', '사운드 링', 'dark', 'rings', '#0a0d16', '#1a2138', '#eef3ff', '#8fa8ff'),
+    ('lpplayer', '고급 LP 플레이어', 'cinematic', 'lpplayer', '#0e0f12', '#2a2d34', '#f6f7fa', '#c9d6e4'),
     # ---------------------------------------------------------------- 타이포
     ('ember', '엠버 포스터', 'dark', 'poster', '#251310', '#503029', '#fff3e9', '#f69c76'),
     ('rose', '로즈 포스터', 'light', 'poster', '#f5e8e7', '#fff7f3', '#633d42', '#b87982'),
@@ -68,6 +75,7 @@ ENTRIES = [
     ('premiere', '프리미어', 'cinematic', 'poster', '#211713', '#513f30', '#fff4df', '#dfb979'),
     ('credits', '엔딩 크레딧', 'cinematic', 'left', '#171717', '#343434', '#f3f1ee', '#b9b5ae'),
     ('focus', '포커스 타이포', 'dark', 'focus', '#101013', '#26262d', '#ffffff', '#ff8a5c'),
+    ('bokeh', '보케 키네틱', 'dark', 'bokeh', '#0b0716', '#331f57', '#ffffff', '#e6b9ff'),
 ]
 
 CATALOG = {key: dict(label=label, style=STYLE_MAP[key], palette=palette, layout=layout,
@@ -153,4 +161,10 @@ LAYOUT_LABELS = {
     'spectrum': '좌우 대칭 스펙트럼과 가사', 'vinyl': '돌아가는 LP와 가사',
     'cassette': '카세트 테이프 라벨과 가사', 'rings': '음악에 맞춰 퍼지는 동심원과 가사',
     'focus': '큰 타이포와 강조 색',
+    'realkaraoke': '화면 아래 두 줄이 번갈아 채워지는 실전 노래방 배치',
+    'glassplayer': '흐린 배경 위 반투명 유리 카드에 담은 앨범 정보와 가사',
+    'lpplayer': '음구와 톤암까지 그린 고급 LP 플레이어',
+    'bokeh': '음악에 반응해 떠오르는 빛 입자와 가사 글로우',
+    'ink': '비대칭 여백, 얇은 선과 낙관이 있는 먹물 자막',
+    'letterbox': '2.35:1 레터박스 안의 곡 정보와 감성 자막',
 }

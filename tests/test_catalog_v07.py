@@ -30,7 +30,9 @@ class CatalogTest(unittest.TestCase):
         self.assertEqual(CATALOG['ytlyrics']['layout'], 'lyricscard')
         self.assertEqual(CATALOG['ytlyrics']['style'], 'lyriccard')
         self.assertEqual(CATALOG['ytsoft']['style'], 'lyriccard')
-        cards = [key for key, d in CATALOG.items() if d['layout'] == 'lyricscard']
+        # v0.11 adds a second card composition (글래스 플레이어) to this family,
+        # so the family is the set of card layouts, not one layout key.
+        cards = [key for key, d in CATALOG.items() if d['layout'] in ('lyricscard', 'glassplayer')]
         self.assertEqual(set(cards), set(FAMILIES['lyriccard']))
 
     def test_karaoke_family_is_only_karaoke_templates(self):

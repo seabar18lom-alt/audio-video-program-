@@ -34,7 +34,7 @@ from dataclasses import dataclass
 from typing import Optional
 
 from PySide6.QtCore import Qt, QRectF, QPointF
-from PySide6.QtGui import (QImage, QPainter, QColor, QFont, QFontMetricsF,
+from PySide6.QtGui import (QImage, QPainter, QBrush, QColor, QFont, QFontMetricsF,
                            QLinearGradient, QRadialGradient, QPen, QPainterPath)
 
 # Lyric card contrast: one crisp current line, calmer and smaller neighbours.
@@ -401,6 +401,10 @@ class RenderContext:
     scroll: float = 1.0
     gap: bool = False
     span: Optional[tuple] = None
+    # Index of the lyric row on screen (0 = the first line of the song). A real
+    # karaoke screen needs it to alternate its two rows; every other renderer
+    # ignores it, and a still frame drawn without it reads as the first line.
+    line_index: int = 0
 
     @property
     def w(self):
@@ -1154,3 +1158,739 @@ def _render_focus(ctx):
 
 
 register_renderer('focus', _render_focus)
+
+
+# ---------------------------------------------------------------- v0.11 helpers
+# The templates below are new in v0.11 and share a small set of helpers that the
+# older layouts did not need: single-line text laid out to one side, an elided
+# fallback for a very long lyric, and one cached blur for a frosted glass card.
+
+def fit_single_line(family, text, rect, size, bold=True, floor=10):
+    """Largest pixel size at or below `size` that holds `text` on one line.
+
+    Returns (font, metrics, line). When even the smallest size cannot hold the
+    text, the line is shortened with '…' instead of raising: a long Korean,
+    Japanese or English lyric must never fail a frame, it only shortens.
+    """
+    text = ' '.join(str(text or '').split())
+    floor = max(6, int(floor))
+    width, height = max(1.0, rect.width()), max(1.0, rect.height())
+    for pixels in range(max(1, int(size)), floor-1, -1):
+        font = QFont(family); font.setPixelSize(pixels); font.setBold(bold)
+        metrics = QFontMetricsF(font)
+        if metrics.horizontalAdvance(text) <= width and metrics.height() <= height:
+            return font, metrics, text
+    font = QFont(family); font.setPixelSize(floor); font.setBold(bold)
+    metrics = QFontMetricsF(font)
+    return font, metrics, metrics.elidedText(text, Qt.ElideRight, int(width))
+
+
+def line_left(rect, metrics, line, align='left'):
+    """Left edge of a single line inside `rect` for 'left' / 'center' / 'right'."""
+    width = metrics.horizontalAdvance(line)
+    if align == 'right':
+        return rect.right()-width
+    if align == 'center':
+        return rect.center().x()-width/2
+    return rect.left()
+
+
+def draw_plain_line(p, rect, text, family, size, colour, align='left', bold=False):
+    """One line of plain text, laid out to `align`, elided when it is too long."""
+    if not text or not str(text).strip():
+        return
+    font, metrics, line = fit_single_line(family, text, rect, size, bold)
+    left = line_left(rect, metrics, line, align)
+    baseline = rect.center().y() + (metrics.ascent()-metrics.descent())/2
+    p.setFont(font)
+    shade = QColor(colour)
+    p.setPen(shade)
+    p.drawText(QPointF(left, baseline), line)
+
+
+def draw_text_safe(p, rect, text, family, size, colour, bold=True, alignment=Qt.AlignCenter,
+                   max_lines=2):
+    """`draw_fitted`, but an over-long lyric is shortened instead of failing."""
+    try:
+        draw_fitted(p, rect, text, family, size, colour, bold, alignment)
+    except ValueError:
+        align = 'center'
+        if alignment & Qt.AlignLeft:
+            align = 'left'
+        elif alignment & Qt.AlignRight:
+            align = 'right'
+        draw_plain_line(p, rect, text, family, size, colour, align, bold)
+
+
+def draw_sung_line(p, rect, text, family, size, fill, base, fraction, align='left',
+                   outline=None, outline_width=0.0, glow=None, glow_width=0.0, bold=True):
+    """One karaoke line, aligned inside `rect`, filled left to right by `fraction`.
+
+    A real karaoke screen pins its two rows to opposite sides, so the fill has to
+    start wherever the line starts instead of always in the middle of the frame.
+    The unsung part stays in `base` behind a thick `outline`, which keeps it
+    readable on any background photo.
+    """
+    if not text or not str(text).strip():
+        return None
+    font, metrics, line = fit_single_line(family, text, rect, size, bold)
+    width = metrics.horizontalAdvance(line)
+    left = line_left(rect, metrics, line, align)
+    baseline = rect.center().y() + (metrics.ascent()-metrics.descent())/2
+    p.save()
+    try:
+        path = QPainterPath(); path.addText(QPointF(left, baseline), font, line)
+        p.setBrush(Qt.NoBrush)
+        if glow is not None and glow_width > 0:
+            for factor, alpha in ((1.0, 16), (.68, 26), (.42, 40), (.22, 58)):
+                shade = QColor(glow); shade.setAlpha(alpha)
+                p.setPen(QPen(shade, glow_width*factor, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+                p.drawPath(path)
+        if outline is not None and outline_width > 0:
+            p.setPen(QPen(QColor(outline), outline_width, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+            p.drawPath(path)
+        p.setPen(Qt.NoPen); p.setBrush(QColor(base)); p.drawPath(path)
+        share = max(0.0, min(1.0, float(fraction)))
+        if share > 0:
+            count = min(len(line), share*len(line))
+            whole = int(count)
+            reach = metrics.horizontalAdvance(line[:whole])
+            if whole < len(line) and count > whole:
+                reach += (count-whole)*metrics.horizontalAdvance(line[whole])
+            pad = outline_width + glow_width*.4 + 4
+            p.save()
+            p.setClipRect(QRectF(left-pad, baseline-metrics.ascent()-pad,
+                                 reach+pad, metrics.height()+pad*2))
+            p.setPen(Qt.NoPen); p.setBrush(QColor(fill)); p.drawPath(path)
+            p.restore()
+    finally:
+        p.restore()
+    return left, width
+
+
+def draw_karaoke_safe(p, rect, text, family, size, fill, base, fraction, bold=True, max_lines=2):
+    """`draw_karaoke`, falling back to one elided line when the box is too small."""
+    if fit_lyric(family, str(text or '').replace('\n', ' '), rect, size, bold, max_lines) is None:
+        return draw_sung_line(p, rect, text, family, size, fill, base, fraction, 'center',
+                              None, 0, None, 0, bold)
+    return draw_karaoke(p, rect, text, family, size, fill, base, fraction, bold, max_lines)
+
+
+# ---------------------------------------------------------------- glass blur cache
+GLASS_BLUR_FACTOR = 24      # the photo is shrunk this many times before it is stretched back
+GLASS_BLUR_KEEP = 3         # blurs kept in memory: one project, never an unbounded cache
+_GLASS_BLUR_CACHE = {}
+_GLASS_BLUR_ORDER = []
+
+
+def blurred_picture(picture, width, height):
+    """A soft, out-of-focus copy of the background photo, cached per image and size.
+
+    Blurring inside every frame would be far too slow at 30fps, so the result is
+    stored against the QImage's own cache key plus the frame size: a song blurs
+    its photo once and reuses that image for all of its frames. `renderers`
+    keeps the last few so switching size or project does not grow the memory.
+    """
+    key = (picture.cacheKey(), picture.width(), picture.height(), int(width), int(height))
+    cached = _GLASS_BLUR_CACHE.get(key)
+    if cached is not None:
+        return cached
+    small_width = max(8, int(width)//GLASS_BLUR_FACTOR)
+    small_height = max(8, int(height)//GLASS_BLUR_FACTOR)
+    small = picture.scaled(small_width, small_height, Qt.KeepAspectRatioByExpanding,
+                           Qt.SmoothTransformation)
+    if small.width() > small_width or small.height() > small_height:
+        small = small.copy(int((small.width()-small_width)/2), int((small.height()-small_height)/2),
+                           small_width, small_height)
+    blurred = small.scaled(int(width), int(height), Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+    _GLASS_BLUR_CACHE[key] = blurred
+    _GLASS_BLUR_ORDER.append(key)
+    while len(_GLASS_BLUR_ORDER) > GLASS_BLUR_KEEP:
+        _GLASS_BLUR_CACHE.pop(_GLASS_BLUR_ORDER.pop(0), None)
+    return blurred
+
+
+def clear_blur_cache():
+    """Drop the cached blurs (used by the tests and when a project is closed)."""
+    _GLASS_BLUR_CACHE.clear()
+    del _GLASS_BLUR_ORDER[:]
+
+
+# ---------------------------------------------------------------- 실전 노래방
+def _render_realkaraoke(ctx):
+    """실전 노래방: two rows fixed at the bottom, alternating like TJ / 금영.
+
+    The row being sung is the upper (left aligned) one on an even lyric index and
+    the lower (right aligned) one on an odd index; the other row already shows the
+    next line, waiting and unsung. During an instrumental gap the coming line
+    waits in the row it will be sung in, so nothing blanks out.
+    """
+    p, w, h, sc = ctx.painter, ctx.w, ctx.h, ctx.scale
+    _draw_plate(ctx)
+    margin = w*.055
+    if w >= h:
+        title_box = QRectF(margin, h*.055, w*.62, h*.075)
+        artist_box = QRectF(margin, h*.135, w*.62, h*.042)
+        room, artist_base = h*.02, 16*sc
+    else:
+        title_box = QRectF(margin, h*.045, w-2*margin, h*.058)
+        artist_box = QRectF(margin, h*.108, w-2*margin, h*.034)
+        room, artist_base = h*.012, 13*sc
+    _draw_header(ctx, title_box, artist_box, Qt.AlignLeft | Qt.AlignVCenter, 24*sc, room, artist_base)
+    # A soft shield behind the two rows: thick outlines alone get lost on a photo.
+    shield = QLinearGradient(0, h*.58, 0, h)
+    if ctx.light:
+        edge = QColor(250, 248, 244, 0); solid = QColor(250, 248, 244, 224)
+    else:
+        edge = QColor(3, 6, 12, 0); solid = QColor(3, 6, 12, 232)
+    shield.setColorAt(0, edge)
+    shield.setColorAt(.45, QColor(solid.red(), solid.green(), solid.blue(), int(solid.alpha()*.78)))
+    shield.setColorAt(1, solid)
+    p.fillRect(QRectF(0, h*.58, w, h*.42), shield)
+    row_height = h*.112
+    upper = QRectF(margin, h*.700, w-2*margin, row_height)
+    lower = QRectF(margin, upper.bottom()+h*.014, w-2*margin, row_height)
+    even = int(ctx.line_index or 0) % 2 == 0
+    current_box, current_align = (upper, 'left') if even else (lower, 'right')
+    next_box, next_align = (lower, 'right') if even else (upper, 'left')
+    text, waiting = ctx.text, False
+    if not str(text or '').strip() and ctx.upcoming:
+        # Instrumental gap: the coming line waits where it will be sung.
+        text, waiting = ctx.upcoming, True
+    _previous, following = ctx.adjacent or ('', '')
+    # A portrait frame is narrower, so the same row would hug both edges.
+    size = min(100, int(ctx.options['font_size']*1.05))*sc*(1.0 if w >= h else .86)
+    fill, base, outline = _karaoke_colours(ctx)
+    p.save()
+    try:
+        p.setOpacity(ctx.opacity)
+        if str(text or '').strip():
+            draw_sung_line(p, current_box, text, ctx.options['font'], size, fill, base,
+                           0.0 if waiting else ctx.fill, current_align, outline,
+                           max(2., 3.2*sc), None, 0, True)
+        if str(following or '').strip():
+            preview = QColor(ctx.design['accent'])
+            preview.setAlpha(158)
+            draw_plain_line(p, next_box, '♪ ' + following, ctx.options['font'], size*.82,
+                            preview, next_align, True)
+    finally:
+        p.restore()
+
+
+register_renderer('realkaraoke', _render_realkaraoke)
+
+
+# ---------------------------------------------------------------- 글래스 플레이어
+def _render_glassplayer(ctx):
+    """A blurred photo under a frosted glass card: Apple Music / Spotify mood.
+
+    The blur is cached per photo and frame size (`blurred_picture`), so the cost
+    is paid once for the whole song instead of 30 times a second. Without a photo
+    the card sits on the template's own colours, so an audio-only project still
+    gets the same composition.
+    """
+    p, w, h, options, sc = ctx.painter, ctx.w, ctx.h, ctx.options, ctx.scale
+    if ctx.picture is not None:
+        p.drawImage(0, 0, blurred_picture(ctx.picture, w, h))
+        # The blur is already soft, so a little less cover than the slider keeps
+        # the photo visible while the card's text stays readable.
+        cover = QColor(255, 255, 255) if ctx.light else QColor(6, 9, 14)
+        cover.setAlpha(int(dim_alpha(ctx.options)*.72))
+        p.fillRect(QRectF(0, 0, w, h), cover)
+        if ctx.themed:
+            tint = QColor(ctx.design['background'])
+            tint.setAlpha(66)
+            p.fillRect(QRectF(0, 0, w, h), tint)
+    else:
+        p.fillRect(QRectF(0, 0, w, h), QColor(ctx.design['background']))
+        wash = QLinearGradient(0, 0, w, h)
+        wash.setColorAt(0, QColor(ctx.design['gradient']))
+        wash.setColorAt(.55, mix_colours(ctx.design['gradient'], ctx.design['background'], .55))
+        wash.setColorAt(1, QColor(ctx.design['background']))
+        p.fillRect(QRectF(0, 0, w, h), wash)
+        # Two soft light pools stand in for a blurred photograph.
+        for fx, fy, share in ((.24, .20, .52), (.80, .78, .44)):
+            pool = QRadialGradient(QPointF(w*fx, h*fy), min(w, h)*share)
+            inner = QColor(ctx.accent); inner.setAlpha(52)
+            pool.setColorAt(0, inner)
+            outer = QColor(ctx.accent); outer.setAlpha(0)
+            pool.setColorAt(1, outer)
+            p.fillRect(QRectF(0, 0, w, h), pool)
+    if w >= h:
+        card = QRectF(w*.085, h*.10, w*.83, h*.80)
+        side = min(card.height()*.40, card.width()*.19)
+        art = QRectF(card.left()+card.width()*.05, card.top()+card.height()*.10, side, side)
+        info_left = art.right()+card.width()*.045
+        info_width = card.right()-card.width()*.05-info_left
+        title_box = QRectF(info_left, card.top()+card.height()*.11, info_width, card.height()*.16)
+        artist_box = QRectF(info_left, title_box.bottom()+card.height()*.012, info_width, card.height()*.085)
+        rows_top = max(art.bottom(), artist_box.bottom())+card.height()*.06
+    else:
+        card = QRectF(w*.06, h*.20, w*.88, h*.64)
+        side = min(card.width()*.30, card.height()*.34)
+        art = QRectF(card.center().x()-side/2, card.top()+card.height()*.075, side, side)
+        title_box = QRectF(card.left()+card.width()*.07, art.bottom()+card.height()*.028,
+                           card.width()*.86, card.height()*.085)
+        artist_box = QRectF(card.left()+card.width()*.07, title_box.bottom()+card.height()*.008,
+                            card.width()*.86, card.height()*.052)
+        rows_top = artist_box.bottom()+card.height()*.038
+    rows = QRectF(card.left()+card.width()*.055, rows_top, card.width()*.89,
+                  max(h*.12, card.bottom()-card.height()*.075-rows_top))
+    # The glass itself: a shadow, a translucent pane, a bright edge.
+    p.setPen(Qt.NoPen)
+    shadow = QColor(0, 0, 0, 96)
+    p.setBrush(shadow)
+    p.drawRoundedRect(card.adjusted(-2*sc, 7*sc, 2*sc, 9*sc), 34*sc, 34*sc)
+    p.setBrush(QColor(255, 255, 255, 44) if not ctx.light else QColor(255, 255, 255, 176))
+    p.drawRoundedRect(card, 32*sc, 32*sc)
+    path = QPainterPath(); path.addRoundedRect(card, 32*sc, 32*sc)
+    p.save()
+    p.setClipPath(path)
+    sheen = QLinearGradient(card.topLeft(), card.bottomRight())
+    sheen.setColorAt(0, QColor(255, 255, 255, 74 if not ctx.light else 140))
+    sheen.setColorAt(.52, QColor(255, 255, 255, 18 if not ctx.light else 58))
+    sheen.setColorAt(1, QColor(255, 255, 255, 10 if not ctx.light else 40))
+    p.fillRect(card, sheen)
+    p.restore()
+    p.setBrush(Qt.NoBrush)
+    p.setPen(QPen(QColor(255, 255, 255, 158 if not ctx.light else 214), max(1., 1.2*sc)))
+    p.drawRoundedRect(card, 32*sc, 32*sc)
+    p.setPen(QPen(QColor(255, 255, 255, 42), max(.8, .8*sc)))
+    p.drawRoundedRect(card.adjusted(2*sc, 2*sc, -2*sc, -2*sc), 30*sc, 30*sc)
+    # Album art thumbnail.
+    art_path = QPainterPath(); art_path.addRoundedRect(art, 16*sc, 16*sc)
+    p.save()
+    p.setClipPath(art_path)
+    if ctx.picture is not None:
+        cover_art = ctx.picture.scaled(int(art.width()), int(art.height()),
+                                       Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation)
+        p.drawImage(int(art.center().x()-cover_art.width()/2),
+                    int(art.center().y()-cover_art.height()/2), cover_art)
+    else:
+        tone = QLinearGradient(art.topLeft(), art.bottomRight())
+        tone.setColorAt(0, QColor(ctx.design['gradient']))
+        tone.setColorAt(1, mix_colours(ctx.design['gradient'], ctx.design['accent'], .30))
+        p.fillRect(art, tone)
+        p.setBrush(Qt.NoBrush)
+        p.setPen(QPen(QColor(255, 255, 255, 70), max(1., 1.1*sc)))
+        for fraction in (.74, .52, .30):
+            p.drawEllipse(art.center(), art.width()*fraction/2, art.height()*fraction/2)
+    p.restore()
+    p.setBrush(Qt.NoBrush)
+    p.setPen(QPen(QColor(255, 255, 255, 96), max(1., 1*sc)))
+    p.drawRoundedRect(art, 16*sc, 16*sc)
+    title_ink = QColor(ctx.ink) if ctx.light else QColor('#ffffff')
+    header_align = Qt.AlignLeft | Qt.AlignVCenter if w >= h else Qt.AlignHCenter | Qt.AlignVCenter
+    artist_align = 'left' if w >= h else 'center'
+    if options['title'].strip():
+        draw_text_safe(p, title_box, options['title'], options['font'],
+                       title_pixels(ctx, 32*sc), title_ink, True, header_align)
+    if options['artist'].strip():
+        artist_colour = mix_colours(ctx.ink, ctx.design['background'], .34) if ctx.light else QColor('#c6d0dd')
+        draw_plain_line(p, artist_box, options['artist'], options['font'], 17*sc,
+                        artist_colour, artist_align, False)
+    previous, following = ctx.adjacent or ('', '')
+    text, next_line, waiting = ctx.text, following, False
+    if not str(text or '').strip() and ctx.upcoming:
+        text, waiting, next_line = ctx.upcoming, True, ''
+    band = QRectF(rows.x(), rows.y()+rows.height()*.30, rows.width(),
+                  rows.height()*(.40 if w >= h else .46))
+    highlight = QColor(ctx.accent); highlight.setAlpha(56)
+    p.setPen(Qt.NoPen); p.setBrush(highlight)
+    p.drawRoundedRect(band, 14*sc, 14*sc)
+    dim_colour = mix_colours(ctx.ink, ctx.design['background'], .45) if ctx.light else QColor('#9aa4b2')
+    if previous:
+        draw_plain_line(p, QRectF(rows.x()+rows.width()*.03, rows.y()+rows.height()*.04,
+                                  rows.width()*.94, rows.height()*.22),
+                        previous, options['font'], options['font_size']*sc*.62, dim_colour, 'center')
+    if next_line:
+        draw_plain_line(p, QRectF(rows.x()+rows.width()*.03, rows.y()+rows.height()*.75,
+                                  rows.width()*.94, rows.height()*.21),
+                        next_line, options['font'], options['font_size']*sc*.62, dim_colour, 'center')
+    if str(text or '').strip():
+        p.save()
+        try:
+            p.setOpacity(ctx.opacity)
+            current = QColor(dim_colour if waiting else (ctx.ink if ctx.light else '#ffffff'))
+            base = QColor(current)
+            if not waiting:
+                # Unsung letters stay clearly dimmer than the sung ones, even on
+                # the bright glass band.
+                base.setAlpha(132)
+            draw_karaoke_safe(p, QRectF(band.x()+band.width()*.03, band.y()+band.height()*.10,
+                                        band.width()*.94, band.height()*.80),
+                              text, options['font'],
+                              options['font_size']*sc*(1.0 if w >= h else .88),
+                              current, base, 0.0 if waiting else ctx.fill, True, 2)
+        finally:
+            p.restore()
+
+
+register_renderer('glassplayer', _render_glassplayer)
+
+
+# ---------------------------------------------------------------- 고급 LP 플레이어
+def _draw_detailed_record(ctx, disc):
+    """A record with real grooves, a diagonal sheen and a printed centre label."""
+    p, sc = ctx.painter, ctx.scale
+    centre, radius = disc.center(), disc.width()/2
+    shadow = QRadialGradient(QPointF(centre.x(), centre.y()+radius*.09), radius*1.04)
+    shadow.setColorAt(.70, QColor(0, 0, 0, 120))
+    shadow.setColorAt(1, QColor(0, 0, 0, 0))
+    p.setPen(Qt.NoPen); p.setBrush(shadow)
+    p.drawEllipse(centre, radius*1.04, radius*1.04)
+    body = QRadialGradient(centre, radius)
+    body.setColorAt(0, QColor('#23252c'))
+    body.setColorAt(.68, QColor('#0a0b0e'))
+    body.setColorAt(.94, QColor('#111318'))
+    body.setColorAt(1, QColor('#383b44'))
+    p.setBrush(body); p.drawEllipse(disc)
+    p.setBrush(Qt.NoBrush)
+    for index in range(25):
+        fraction = .93 - index*.027
+        p.setPen(QPen(QColor(255, 255, 255, 16 if index % 2 else 9), max(.6, .8*sc)))
+        p.drawEllipse(centre, radius*fraction, radius*fraction)
+        p.setPen(QPen(QColor(0, 0, 0, 34), max(.6, .7*sc)))
+        p.drawEllipse(centre, radius*(fraction-.008), radius*(fraction-.008))
+    # Diagonal light sweeping across the disc, like a lamp over vinyl.
+    p.save()
+    clip = QPainterPath(); clip.addEllipse(disc)
+    p.setClipPath(clip)
+    sheen = QLinearGradient(disc.topLeft(), disc.bottomRight())
+    sheen.setColorAt(0, QColor(255, 255, 255, 0))
+    sheen.setColorAt(.38, QColor(255, 255, 255, 0))
+    sheen.setColorAt(.49, QColor(255, 255, 255, 58))
+    sheen.setColorAt(.58, QColor(255, 255, 255, 0))
+    sheen.setColorAt(.78, QColor(255, 255, 255, 26))
+    sheen.setColorAt(.86, QColor(255, 255, 255, 0))
+    p.fillRect(disc, sheen)
+    p.restore()
+    label = QRectF(0, 0, radius*.64, radius*.64)
+    label.moveCenter(centre)
+    p.save()
+    label_path = QPainterPath(); label_path.addEllipse(label)
+    p.setClipPath(label_path)
+    if ctx.picture is not None:
+        cover = ctx.picture.scaled(int(label.width()), int(label.height()),
+                                   Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation)
+        p.drawImage(int(label.center().x()-cover.width()/2),
+                    int(label.center().y()-cover.height()/2), cover)
+    else:
+        tone = QRadialGradient(centre, radius*.32)
+        tone.setColorAt(0, mix_colours(ctx.accent, '#ffffff', .34))
+        tone.setColorAt(1, QColor(ctx.accent))
+        p.fillRect(label, tone)
+        p.setBrush(Qt.NoBrush)
+        p.setPen(QPen(QColor(255, 255, 255, 74), max(1., 1*sc)))
+        p.drawEllipse(label.adjusted(label.width()*.24, label.height()*.24,
+                                     -label.width()*.24, -label.height()*.24))
+    p.restore()
+    p.setBrush(Qt.NoBrush)
+    p.setPen(QPen(QColor(0, 0, 0, 100), max(1., 1.4*sc)))
+    p.drawEllipse(label)
+    p.setPen(Qt.NoPen); p.setBrush(QColor('#05070a'))
+    p.drawEllipse(centre, radius*.036, radius*.036)
+    p.setBrush(QColor(206, 212, 220, 225))
+    p.drawEllipse(centre, radius*.020, radius*.020)
+
+
+def _draw_tonearm(ctx, disc):
+    """A metal tonearm from the upper right, its needle resting on the record."""
+    p, w, h, sc = ctx.painter, ctx.w, ctx.h, ctx.scale
+    radius = disc.width()/2
+    pivot = QPointF(min(w-disc.width()*.08, disc.right()+w*.035),
+                    max(h*.055, disc.top()-h*.035))
+    target = QPointF(disc.center().x()-radius*.28, disc.center().y()+radius*.40)
+    arm = target-pivot
+    length = math.hypot(arm.x(), arm.y()) or 1.0
+    ux, uy = arm.x()/length, arm.y()/length
+    weight = QPointF(pivot.x()-ux*27*sc, pivot.y()-uy*27*sc)
+    metal = QLinearGradient(pivot, target)
+    metal.setColorAt(0, QColor('#f0f3f7'))
+    metal.setColorAt(.42, QColor('#aab1bb'))
+    metal.setColorAt(.72, QColor('#79808b'))
+    metal.setColorAt(1, QColor('#ccd2da'))
+    # A small base plate makes the pivot read as the arm's mount, not a line end.
+    p.setPen(QPen(QColor('#14171c'), max(1., 1.2*sc)))
+    p.setBrush(QColor('#23272e'))
+    p.drawRoundedRect(QRectF(pivot.x()-16*sc, pivot.y()-11*sc, 32*sc, 22*sc), 5*sc, 5*sc)
+    p.setBrush(Qt.NoBrush)
+    p.setPen(QPen(QColor(0, 0, 0, 120), 10*sc, Qt.SolidLine, Qt.RoundCap))
+    p.drawLine(pivot, target)
+    p.setPen(QPen(QBrush(metal), 6*sc, Qt.SolidLine, Qt.RoundCap))
+    p.drawLine(pivot, target)
+    p.setPen(QPen(QColor('#1e2229'), max(1., 1.2*sc)))
+    p.setBrush(QColor('#3b414a'))
+    p.drawEllipse(weight, 11*sc, 11*sc)
+    p.setPen(Qt.NoPen)
+    p.setBrush(QColor('#c4cbd4'))
+    p.drawEllipse(pivot, 9*sc, 9*sc)
+    p.setBrush(QColor('#5c636d'))
+    p.drawEllipse(pivot, 4.5*sc, 4.5*sc)
+    angle = math.degrees(math.atan2(arm.y(), arm.x()))
+    p.save()
+    p.translate(target)
+    p.rotate(angle+90)
+    p.setPen(Qt.NoPen)
+    p.setBrush(QColor('#14171c'))
+    p.drawRoundedRect(QRectF(-7*sc, -5*sc, 14*sc, 27*sc), 3*sc, 3*sc)
+    p.setBrush(QColor(ctx.accent))
+    p.drawRoundedRect(QRectF(-4*sc, 12*sc, 8*sc, 6*sc), 2*sc, 2*sc)
+    p.restore()
+    p.setBrush(QColor(255, 255, 255, 205))
+    p.drawEllipse(QPointF(target.x(), target.y()+21*sc), 1.7*sc, 1.7*sc)
+
+
+def _render_lpplayer(ctx):
+    """A detailed turntable: grooved disc, sheen, spindle and a metal tonearm."""
+    p, w, h, options, sc = ctx.painter, ctx.w, ctx.h, ctx.options, ctx.scale
+    _draw_plate(ctx)
+    margin = w*.07
+    glow = QRadialGradient(QPointF(w*.27, h*.52), min(w, h)*.62)
+    inner = QColor(ctx.accent); inner.setAlpha(40)
+    glow.setColorAt(0, inner)
+    outer = QColor(ctx.accent); outer.setAlpha(0)
+    glow.setColorAt(1, outer)
+    p.fillRect(QRectF(0, 0, w, h), glow)
+    room = h*.05
+    if w >= h:
+        side = min(h*.74, w*.42)
+        disc = QRectF(w*.06, h*.5-side/2, side, side)
+        title_box = QRectF(w*.53, h*.165, w*.40, h*.115)
+        artist_box = QRectF(w*.53, h*.295, w*.40, h*.05)
+        box = QRectF(w*.53, h*.385, w*.40, h*.31)
+        rule = QRectF(w*.53, h*.365, w*.10, max(1.5, 3*sc))
+        # The lyric column gets a soft darkening, so the record stays clean and
+        # the words stay readable over a busy photo.
+        wash = QLinearGradient(w*.44, 0, w, 0)
+        wash.setColorAt(0, QColor(4, 5, 8, 0))
+        wash.setColorAt(.55, QColor(4, 5, 8, 96))
+        wash.setColorAt(1, QColor(4, 5, 8, 160))
+        p.fillRect(QRectF(w*.44, 0, w*.56, h), wash)
+    else:
+        side = min(w*.86, h*.36)
+        disc = QRectF(w*.5-side/2, h*.10, side, side)
+        title_box = QRectF(margin, h*.485, w-2*margin, h*.075)
+        artist_box = QRectF(margin, h*.565, w-2*margin, h*.04)
+        box = QRectF(margin, h*.63, w-2*margin, h*.215)
+        rule = QRectF(w*.5-25*sc, h*.612, 50*sc, max(1.5, 3*sc))
+        room = h*.02
+        wash = QLinearGradient(0, h*.42, 0, h)
+        wash.setColorAt(0, QColor(4, 5, 8, 0))
+        wash.setColorAt(.45, QColor(4, 5, 8, 104))
+        wash.setColorAt(1, QColor(4, 5, 8, 165))
+        p.fillRect(QRectF(0, h*.42, w, h*.58), wash)
+    _draw_detailed_record(ctx, disc)
+    _draw_tonearm(ctx, disc)
+    _draw_cinematic_bars(ctx)
+    p.setPen(Qt.NoPen); p.setBrush(QColor(ctx.accent)); p.drawRect(rule)
+    _draw_header(ctx, title_box, artist_box, Qt.AlignCenter, 32*sc, room)
+    p.save()
+    try:
+        p.setOpacity(ctx.opacity)
+        draw_text_safe(p, box, ctx.text, options['font'], options['font_size']*sc,
+                       QColor(ctx.ink), True, Qt.AlignCenter)
+    finally:
+        p.restore()
+
+
+register_renderer('lpplayer', _render_lpplayer)
+
+
+# ---------------------------------------------------------------- 보케 키네틱
+def _bokeh_seed(index, salt):
+    """A repeatable 0..1 value per particle, so a frame can be rendered twice."""
+    value = math.sin((index+1)*12.9898 + salt*78.233)*43758.5453
+    return value-math.floor(value)
+
+
+def _render_bokeh(ctx):
+    """Light particles drifting up and pulsing with the audio, lyric glowing."""
+    p, w, h, options, sc = ctx.painter, ctx.w, ctx.h, ctx.options, ctx.scale
+    _draw_plate(ctx)
+    level = 0.0
+    if ctx.spectrum is not None and ctx.time is not None:
+        try:
+            level = max(0.0, min(1.0, float(ctx.spectrum.level(ctx.time))))
+        except Exception:
+            level = 0.0
+    moment = float(ctx.time or 0.0)
+    veil = QColor(255, 255, 255, 36) if ctx.light else QColor(4, 3, 10, 54)
+    p.fillRect(QRectF(0, 0, w, h), veil)
+    p.save()
+    p.setPen(Qt.NoPen)
+    span = min(w, h)
+    for index in range(42):
+        x_seed = _bokeh_seed(index, 1)
+        y_seed = _bokeh_seed(index, 2)
+        speed = .035 + .085*_bokeh_seed(index, 3)
+        # Squaring the seed makes a few big soft discs and many small sparks.
+        spread = _bokeh_seed(index, 4)**2
+        base_size = (.007 + .062*spread)*span
+        phase = _bokeh_seed(index, 5)*2*math.pi
+        pulse = .5 + .5*math.sin(moment*1.7 + phase)
+        energy = max(pulse*.42, level*(.55 + .45*pulse))
+        radius = max(1.4, base_size*(.55 + 1.05*energy))
+        x = w*(x_seed + .028*math.sin(moment*.6 + phase))
+        y = h*(1.06 - ((y_seed + moment*speed*(1 + level*.9)) % 1.12))
+        alpha = int(34 + 150*energy)
+        shade = mix_colours(ctx.accent, ctx.ink, .22*_bokeh_seed(index, 6))
+        glow = QRadialGradient(QPointF(x, y), radius)
+        core = QColor(shade); core.setAlpha(min(252, alpha+78))
+        glow.setColorAt(0, core)
+        middle = QColor(shade); middle.setAlpha(max(6, alpha//2))
+        glow.setColorAt(.55, middle)
+        edge = QColor(shade); edge.setAlpha(0)
+        glow.setColorAt(1, edge)
+        p.setBrush(glow)
+        p.drawEllipse(QPointF(x, y), radius, radius)
+    p.restore()
+    # A gentle scrim only behind the words: the particles stay visible elsewhere.
+    scrim = QLinearGradient(0, h*.20, 0, h*.84)
+    clear = QColor(255, 255, 255, 0) if ctx.light else QColor(0, 0, 0, 0)
+    solid = QColor(255, 255, 255, 112) if ctx.light else QColor(0, 0, 0, 108)
+    scrim.setColorAt(0, clear)
+    scrim.setColorAt(.34, solid)
+    scrim.setColorAt(.66, solid)
+    scrim.setColorAt(1, clear)
+    p.fillRect(QRectF(0, h*.20, w, h*.64), scrim)
+    margin = w*.08
+    _draw_header(ctx, QRectF(margin, h*.095, w-2*margin, h*.085),
+                 QRectF(margin, h*.195, w-2*margin, h*.045), Qt.AlignCenter, 28*sc, h*.05, 17*sc)
+    box = QRectF(margin, h*.345, w-2*margin, h*.33)
+    fill = QColor(ctx.accent)
+    base = QColor(ctx.ink)
+    base.setAlpha(92 if ctx.light else 128)
+    size = min(100, int(options['font_size']*1.35))*sc
+    p.save()
+    try:
+        p.setOpacity(ctx.opacity)
+        try:
+            draw_karaoke_outlined(p, box, ctx.text, options['font'], size, fill, base, ctx.fill,
+                                  None, 0, QColor(ctx.accent), max(6., 12*sc), True, 2)
+        except ValueError:
+            draw_sung_line(p, box, ctx.text, options['font'], size*.8, fill, base, ctx.fill,
+                           'center', None, 0, QColor(ctx.accent), max(6., 12*sc), True)
+    finally:
+        p.restore()
+
+
+register_renderer('bokeh', _render_bokeh)
+
+
+# ---------------------------------------------------------------- 먹물 여백
+def _render_ink(ctx):
+    """Quiet asymmetric whitespace: a thin point line and a small red seal."""
+    p, w, h, options, sc = ctx.painter, ctx.w, ctx.h, ctx.options, ctx.scale
+    _draw_plate(ctx)
+    veil = QColor(ctx.design['background'])
+    veil.setAlpha(84 if ctx.light else 76)
+    p.fillRect(QRectF(0, 0, w, h), veil)
+    # The paper is heavier on the left, where the words are: the right side keeps
+    # the photo and the empty space that this template is built around.
+    wash = QLinearGradient(0, 0, w*.74, 0)
+    heavy = QColor(ctx.design['background'])
+    heavy.setAlpha(150 if ctx.light else 132)
+    light_edge = QColor(ctx.design['background'])
+    light_edge.setAlpha(0)
+    wash.setColorAt(0, heavy)
+    wash.setColorAt(.62, QColor(heavy.red(), heavy.green(), heavy.blue(), int(heavy.alpha()*.58)))
+    wash.setColorAt(1, light_edge)
+    p.fillRect(QRectF(0, 0, w, h), wash)
+    blot = QRadialGradient(QPointF(w*.86, h*.16), min(w, h)*.58)
+    tone = QColor(ctx.ink); tone.setAlpha(22)
+    blot.setColorAt(0, tone)
+    edge = QColor(ctx.ink); edge.setAlpha(0)
+    blot.setColorAt(1, edge)
+    p.fillRect(QRectF(0, 0, w, h), blot)
+    if w >= h:
+        left, block_w, line_x = w*.135, w*.55, w*.755
+        title_top, block_top, block_h = h*.205, h*.40, h*.23
+        title_base, artist_base, room = 26*sc, 15*sc, h*.03
+    else:
+        left, block_w, line_x = w*.11, w*.77, w*.885
+        title_top, block_top, block_h = h*.265, h*.415, h*.20
+        title_base, artist_base, room = 24*sc, 13*sc, h*.02
+    accent = QColor(ctx.accent)
+    p.setPen(Qt.NoPen); p.setBrush(accent)
+    p.fillRect(QRectF(line_x, h*.16, max(1., 1.4*sc), h*.43), accent)
+    p.fillRect(QRectF(left, block_top-h*.048, block_w*.22, max(1., 1.4*sc)), accent)
+    side = 46*sc
+    p.save()
+    # The seal sits under the point line, like a signature stamp on a page.
+    p.translate(line_x-side/2, h*.16+h*.43+22*sc)
+    p.rotate(-3)
+    stamp_fill = QColor(ctx.accent); stamp_fill.setAlpha(234)
+    p.setPen(Qt.NoPen); p.setBrush(stamp_fill)
+    p.drawRoundedRect(QRectF(0, 0, side, side), 3*sc, 3*sc)
+    mark = QColor(ctx.design['background']); mark.setAlpha(214)
+    p.setBrush(Qt.NoBrush)
+    p.setPen(QPen(mark, max(1., 2*sc), Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+    inset = side*.23
+    p.drawRect(QRectF(inset, inset, side-2*inset, side-2*inset))
+    p.drawLine(QPointF(side*.5, side*.20), QPointF(side*.5, side*.80))
+    p.drawLine(QPointF(side*.24, side*.5), QPointF(side*.76, side*.5))
+    p.restore()
+    _draw_header(ctx, QRectF(left, title_top, block_w, h*.095),
+                 QRectF(left, title_top+h*.108, block_w, h*.048), Qt.AlignLeft | Qt.AlignVCenter,
+                 title_base, room, artist_base)
+    p.save()
+    try:
+        p.setOpacity(ctx.opacity)
+        draw_text_safe(p, QRectF(left, block_top, block_w, block_h), ctx.text, options['font'],
+                       options['font_size']*sc*1.12, QColor(ctx.ink), True,
+                       Qt.AlignLeft | Qt.AlignVCenter)
+    finally:
+        p.restore()
+
+
+register_renderer('ink', _render_ink)
+
+
+# ---------------------------------------------------------------- 시네마틱 레터박스
+def _render_letterbox(ctx):
+    """A 2.35:1 cinematic frame: black bars, mini song info, a quiet subtitle."""
+    p, w, h, options, sc = ctx.painter, ctx.w, ctx.h, ctx.options, ctx.scale
+    _draw_plate(ctx)
+    # 2.35:1 where the frame allows it, capped so a tall frame keeps room for text.
+    bar = max(h*.045, min(h*.18, (h-w/2.35)/2))
+    top, bottom = QRectF(0, 0, w, bar), QRectF(0, h-bar, w, bar)
+    black = QColor('#050608')
+    p.fillRect(top, black); p.fillRect(bottom, black)
+    content = QRectF(0, bar, w, h-2*bar)
+    hairline = QColor(ctx.accent); hairline.setAlpha(90)
+    p.setPen(Qt.NoPen); p.setBrush(hairline)
+    p.fillRect(QRectF(0, content.top()-max(1., 1*sc), w, max(1., 1*sc)), hairline)
+    p.fillRect(QRectF(0, content.bottom(), w, max(1., 1*sc)), hairline)
+    info_x = w*.075
+    info_y = content.top()+content.height()*.07
+    dash = QRectF(info_x, info_y+h*.012, w*.026, max(1.4, 2*sc))
+    p.fillRect(dash, QColor(ctx.accent))
+    title_box = QRectF(info_x+dash.width()+11*sc, info_y-h*.010, w*.58, h*.052)
+    artist_box = QRectF(info_x+dash.width()+11*sc, info_y+h*.042, w*.58, h*.032)
+    if options['title'].strip():
+        draw_text_safe(p, title_box, options['title'], options['font'],
+                       title_pixels(ctx, 24*sc), QColor(ctx.ink), True,
+                       Qt.AlignLeft | Qt.AlignVCenter)
+    if options['artist'].strip():
+        draw_plain_line(p, artist_box, options['artist'], options['font'], 13*sc,
+                        QColor(ctx.accent), 'left', False)
+    subtitle = QRectF(w*.12, content.bottom()-content.height()*.285, w*.76, content.height()*.20)
+    scrim_top = max(content.top(), subtitle.top()-h*.05)
+    scrim = QLinearGradient(0, scrim_top, 0, content.bottom())
+    scrim.setColorAt(0, QColor(0, 0, 0, 0))
+    scrim.setColorAt(1, QColor(0, 0, 0, 168))
+    p.fillRect(QRectF(0, scrim_top, w, content.bottom()-scrim_top), scrim)
+    p.save()
+    try:
+        p.setOpacity(ctx.opacity)
+        shadow = QColor(0, 0, 0, 165)
+        draw_text_safe(p, subtitle.translated(0, 2*sc), ctx.text, options['font'],
+                       options['font_size']*sc*.95, shadow, True, Qt.AlignCenter)
+        draw_text_safe(p, subtitle, ctx.text, options['font'], options['font_size']*sc*.95,
+                       QColor(ctx.ink), True, Qt.AlignCenter)
+    finally:
+        p.restore()
+
+
+register_renderer('letterbox', _render_letterbox)
