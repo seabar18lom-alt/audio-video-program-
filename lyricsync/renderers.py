@@ -1195,11 +1195,15 @@ def line_left(rect, metrics, line, align='left'):
     return rect.left()
 
 
-def draw_plain_line(p, rect, text, family, size, colour, align='left', bold=False):
-    """One line of plain text, laid out to `align`, elided when it is too long."""
+def draw_plain_line(p, rect, text, family, size, colour, align='left', bold=False, floor=10):
+    """One line of plain text, laid out to `align`, elided when it is too long.
+
+    `floor` is the smallest size still tried: a long preview line is shortened
+    with '…' at that size instead of shrinking to something unreadable.
+    """
     if not text or not str(text).strip():
         return
-    font, metrics, line = fit_single_line(family, text, rect, size, bold)
+    font, metrics, line = fit_single_line(family, text, rect, size, bold, floor)
     left = line_left(rect, metrics, line, align)
     baseline = rect.center().y() + (metrics.ascent()-metrics.descent())/2
     p.setFont(font)
@@ -1223,7 +1227,7 @@ def draw_text_safe(p, rect, text, family, size, colour, bold=True, alignment=Qt.
 
 
 def draw_sung_line(p, rect, text, family, size, fill, base, fraction, align='left',
-                   outline=None, outline_width=0.0, glow=None, glow_width=0.0, bold=True):
+                   outline=None, outline_width=0.0, glow=None, glow_width=0.0, bold=True, floor=10):
     """One karaoke line, aligned inside `rect`, filled left to right by `fraction`.
 
     A real karaoke screen pins its two rows to opposite sides, so the fill has to
@@ -1233,7 +1237,7 @@ def draw_sung_line(p, rect, text, family, size, fill, base, fraction, align='lef
     """
     if not text or not str(text).strip():
         return None
-    font, metrics, line = fit_single_line(family, text, rect, size, bold)
+    font, metrics, line = fit_single_line(family, text, rect, size, bold, floor)
     width = metrics.horizontalAdvance(line)
     left = line_left(rect, metrics, line, align)
     baseline = rect.center().y() + (metrics.ascent()-metrics.descent())/2
@@ -1271,9 +1275,34 @@ def draw_sung_line(p, rect, text, family, size, fill, base, fraction, align='lef
 def draw_karaoke_safe(p, rect, text, family, size, fill, base, fraction, bold=True, max_lines=2):
     """`draw_karaoke`, falling back to one elided line when the box is too small."""
     if fit_lyric(family, str(text or '').replace('\n', ' '), rect, size, bold, max_lines) is None:
-        return draw_sung_line(p, rect, text, family, size, fill, base, fraction, 'center',
-                              None, 0, None, 0, bold)
+        return draw_sung_line(p, rect, text, family, size*.7, fill, base, fraction, 'center',
+                              None, 0, None, 0, bold, max(12, int(size*.55)))
     return draw_karaoke(p, rect, text, family, size, fill, base, fraction, bold, max_lines)
+
+
+def draw_karaoke_row(p, rect, text, family, size, fill, base, fraction, align='left',
+                     outline=None, outline_width=0.0, bold=True):
+    """One fixed-height karaoke row: readable line, two wrapped lines, or an elide.
+
+    A real karaoke screen keeps two rows at a fixed height, so one very long lyric
+    is first wrapped onto a second line inside its own row and only then shortened
+    with '…'. Either way the letters stay readable instead of collapsing to a few
+    pixels, and the frame never fails.
+    """
+    flat = ' '.join(str(text or '').split())
+    if not flat:
+        return None
+    font, metrics, _line = fit_single_line(family, flat, rect, size, bold, 10)
+    if metrics.horizontalAdvance(flat) <= rect.width() and metrics.height() <= rect.height() \
+            and font.pixelSize() >= size*.72:
+        return draw_sung_line(p, rect, flat, family, size, fill, base, fraction, align,
+                              outline, outline_width, None, 0, bold)
+    if fit_lyric(family, flat, rect, size*.86, bold, 2) is not None:
+        # Two lines are centred in the row, so a wrapped row still looks deliberate.
+        return draw_karaoke_outlined(p, rect, flat, family, size*.86, fill, base, fraction,
+                                     outline, outline_width, None, 0, bold, 2)
+    return draw_sung_line(p, rect, flat, family, size*.72, fill, base, fraction, align,
+                          outline, outline_width, None, 0, bold, max(12, int(size*.6)))
 
 
 # ---------------------------------------------------------------- glass blur cache
@@ -1365,14 +1394,14 @@ def _render_realkaraoke(ctx):
     try:
         p.setOpacity(ctx.opacity)
         if str(text or '').strip():
-            draw_sung_line(p, current_box, text, ctx.options['font'], size, fill, base,
-                           0.0 if waiting else ctx.fill, current_align, outline,
-                           max(2., 3.2*sc), None, 0, True)
+            draw_karaoke_row(p, current_box, text, ctx.options['font'], size, fill, base,
+                             0.0 if waiting else ctx.fill, current_align, outline,
+                             max(2., 3.2*sc), True)
         if str(following or '').strip():
             preview = QColor(ctx.design['accent'])
             preview.setAlpha(158)
             draw_plain_line(p, next_box, '♪ ' + following, ctx.options['font'], size*.82,
-                            preview, next_align, True)
+                            preview, next_align, True, max(12, int(size*.55)))
     finally:
         p.restore()
 
